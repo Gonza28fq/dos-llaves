@@ -1,27 +1,25 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { MeshWallet, YaciProvider } from "@meshsdk/core";
+import { type BuiltTx, MeshWallet, YaciProvider } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
-import { GiftCardContract, hasBundledBlueprint } from "./contract.js";
+import { hasBundledBlueprint, paymentKeyHash, VaultContract } from "./contract.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
-import type { BuiltTx } from "@meshsdk/core";
+import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 
-import { launchSettings, ProtocolSettings } from "./settings.js";
-
-// End-to-end integration test against a real local devnet (Yaci DevKit):
-// launch a Settings instance, lock a gift card, pause the protocol (redeeming
-// is then rejected), unpause it, and redeem. It is gated so it runs ONLY when a
-// devnet is available and the on-chain blueprint has been built:
+// End-to-end test against a real local devnet (Yaci DevKit). It walks the
+// whole security story of spec/vault.md with real transactions:
 //
-//   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
-//     exported by the devnet component's ephemeral `just test`.
-//   • a bundled blueprint — produced by the on-chain `just build`.
+//   1. the admin launches Settings naming the guardian;
+//   2. the owner opens two vaults;
+//   3. the owner alone cannot use the guardian path (the guardian must sign);
+//   4. while paused, the guardian path is refused but Escape still works
+//      (governance cannot lock funds);
+//   5. unpaused, owner + guardian withdraw to a destination.
 //
-// Otherwise it skips, so `just test` stays green with no devnet. This file ends
-// in `.test.ts`, so it is excluded from the library build (tsconfig) and never
-// reaches the importable package.
+// It runs only when a devnet is up (INDEXER_URL) and the blueprint is bundled;
+// otherwise it skips, so `just test` stays green without a devnet.
 
 for (const path of ["../.env", ".env.local", ".env"]) {
   if (existsSync(path)) loadDotenv({ path, override: false });
@@ -30,126 +28,145 @@ for (const path of ["../.env", ".env.local", ".env"]) {
 const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
 const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
 const canRun = indexerUrl !== "" && hasBundledBlueprint();
-
-// When set (by the end-to-end CI smoke test), a skip is a failure — but only
-// once a devnet is actually live (INDEXER_URL set). See the plain MeshJS
-// template's integration test for the reasoning.
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("GiftCard + Settings on a Yaci devnet", () => {
+  describe("Vault on a Yaci devnet", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
-      throw new Error(
-        "Devnet is live but no bundled blueprint — build the on-chain component first.",
-      );
+      throw new Error("Devnet is live but no bundled blueprint — build on-chain first.");
     });
   });
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Sign a built transaction with its payer and submit it. Returns the tx hash. */
-async function signAndSubmit(built: BuiltTx): Promise<string> {
-  await built.sign();
-  await built.submit();
-  return built.txHash;
-}
-
-/** Poll `fn` until `ok(result)` or we run out of tries. */
-async function poll<T>(
-  fn: () => Promise<T>,
-  ok: (v: T) => boolean,
-  tries = 60,
-  ms = 1000,
-): Promise<T> {
+async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60): Promise<T> {
   let last!: T;
   for (let i = 0; i < tries; i++) {
     last = await fn();
     if (ok(last)) return last;
-    await wait(ms);
+    await wait(1000);
   }
-  throw new Error("timed out waiting for the devnet to reach the expected state");
+  throw new Error("timed out waiting for the devnet");
 }
 
-(canRun ? describe : describe.skip)("GiftCard + Settings on a Yaci devnet", () => {
-  it("redeems only while the protocol is not paused", async () => {
+async function newWallet(provider: YaciProvider): Promise<MeshWallet> {
+  const brewed = MeshWallet.brew();
+  const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+  const wallet = new MeshWallet({
+    networkId: 0,
+    fetcher: provider,
+    submitter: provider,
+    key: { type: "mnemonic", words },
+  });
+  await wallet.init();
+  return wallet;
+}
+
+async function submit(provider: YaciProvider, built: BuiltTx): Promise<string> {
+  await built.submit();
+  await waitForTx(provider, built.txHash);
+  return built.txHash;
+}
+
+(canRun ? describe : describe.skip)("Vault on a Yaci devnet", () => {
+  it("needs owner + guardian, can be paused, and always lets the owner escape", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
 
-    // A fresh throwaway wallet — no seed phrase needed, the devnet faucet funds
-    // it. (brew() returns the mnemonic words; tolerate string or string[].)
-    const brewed = MeshWallet.brew();
-    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
-    const wallet = new MeshWallet({
-      networkId: 0,
-      fetcher: provider,
-      submitter: provider,
-      key: { type: "mnemonic", words },
-    });
-    await wallet.init();
-    const address = await wallet.getChangeAddress();
+    // Three throwaway wallets; only the owner pays fees. The owner's wallet is
+    // also the Settings admin here, to keep the test short.
+    const owner = await newWallet(provider);
+    const guardian = await newWallet(provider);
+    const destination = await newWallet(provider);
+    const ownerAddr = await owner.getChangeAddress();
+    const guardianPkh = paymentKeyHash(await guardian.getChangeAddress());
+    const destAddr = await destination.getChangeAddress();
 
-    // Fund from the faucet: a small UTxO usable as collateral + large ones to
-    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace.
-    await provider.addressTopup(address, "10"); // collateral
-    await provider.addressTopup(address, "10000");
-    await provider.addressTopup(address, "10000");
-    await poll(
-      () => provider.fetchAddressUTxOs(address),
-      (utxos) => utxos.length >= 3,
-    );
+    await provider.addressTopup(ownerAddr, "10"); // collateral
+    await provider.addressTopup(ownerAddr, "10000");
+    await poll(() => provider.fetchAddressUTxOs(ownerAddr), (u) => u.length >= 2);
 
     const network = await resolveNetwork(
-      {
-        network: "preview",
-        networkId: 0,
-        provider: { kind: "yaci", url: indexerUrl, adminUrl },
-        mnemonic: words,
-      },
+      { network: "preprod", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: [] },
       provider,
     );
-    const settingsInput = { provider, wallet, network };
+    const base = { provider, wallet: owner, network };
 
-    // Launch the Settings instance, unpaused.
-    const launch = await launchSettings({ ...settingsInput, applyDelay: 0 });
-    await waitForTx(provider, await signAndSubmit(launch.built));
-    const settings = new ProtocolSettings({ ...settingsInput, deployment: launch.deployment });
-    expect(await settings.read()).toEqual({ paused: false, pending: null });
-
-    const contract = new GiftCardContract({
-      provider,
-      network,
-      wallet,
-      settings: settings.ref,
-    });
+    // 1. Settings names the guardian.
+    const launch = await launchSettings({ ...base, guardian: guardianPkh, applyDelay: 0 });
+    await launch.built.sign();
+    await submit(provider, launch.built);
+    const settings = new ProtocolSettings({ ...base, deployment: launch.deployment });
+    expect(await settings.read()).toEqual({ guardian: guardianPkh, paused: false, pending: null });
 
     const setPaused = async (paused: boolean) => {
-      const proposal = await settings.proposePaused(paused);
-      await waitForTx(provider, await signAndSubmit(proposal.built));
+      const proposal = await settings.propose({ paused });
+      await proposal.built.sign();
+      await submit(provider, proposal.built);
       await waitUntil(provider, proposal.applyAfter);
-      await waitForTx(provider, await signAndSubmit(await settings.apply()));
-      expect(await settings.read()).toEqual({ paused, pending: null });
+      const apply = await settings.apply();
+      await apply.sign();
+      await submit(provider, apply);
+      expect((await settings.read()).paused).toBe(paused);
     };
 
-    // Create: mint a unique token and lock 5 ADA at the redeem script address.
-    const create = await contract.createGiftCard("IntegrationGift", {
-      lovelace: 5_000_000n,
+    // 2. Two vaults: A opens now (escape far away); B opens now and can be
+    //    escaped ~20 s from now.
+    const vault = new VaultContract({ ...base, settings: settings.ref });
+    const now = await chainTime(provider);
+    const ownerPkh = paymentKeyHash(ownerAddr);
+    const depositA = await vault.deposit({ owner: ownerPkh, unlockAt: now - 1000, escapeAt: now + 86_400_000, lovelace: 50_000_000n });
+    await depositA.sign();
+    await submit(provider, depositA);
+    const depositB = await vault.deposit({ owner: ownerPkh, unlockAt: now - 1000, escapeAt: now + 20_000, lovelace: 20_000_000n });
+    await depositB.sign();
+    await submit(provider, depositB);
+    const vaultA = (await vault.getVault(depositA.txHash, 0))!;
+    const vaultB = (await vault.getVault(depositB.txHash, 0))!;
+    expect(vaultA.datum.owner).toBe(ownerPkh);
+    expect(vaultB.lovelace).toBe(20_000_000n);
+
+    // 3. The guardian path needs the guardian's key: signed by the owner
+    //    alone it is still missing a signature and cannot be submitted.
+    const ownerOnly = await vault.withdraw(vaultA, destAddr, "guardian");
+    await ownerOnly.sign();
+    expect(ownerOnly.missing.map((k) => k.keyHash)).toContain(guardianPkh);
+    await expect(ownerOnly.submit()).rejects.toThrow();
+
+    // Escape before escape_at is refused (at build or at submission).
+    const early = vault.withdraw(vaultA, destAddr, "escape").then(async (b) => {
+      await b.sign();
+      await b.submit();
     });
-    await create.sign();
-    await create.submit();
-    await waitForTx(provider, create.txHash);
-    const giftUtxo = await contract.getGiftCardUtxo(create.txHash);
-    expect(giftUtxo, "the create tx should produce a gift-card UTxO").toBeDefined();
+    await expect(early).rejects.toThrow();
 
-    // Paused: the redeem validator rejects the spend (script evaluation fails).
+    // 4. Paused: the guardian path fails script evaluation…
     await setPaused(true);
-    await expect(contract.redeemGiftCard(giftUtxo!)).rejects.toThrow();
+    await expect(vault.withdraw(vaultA, destAddr, "guardian")).rejects.toThrow();
 
-    // Unpaused: redeeming works again.
+    //    …but the owner can still escape vault B once escape_at has passed.
+    await waitUntil(provider, vaultB.datum.escapeAt + 2000);
+    const escape = await vault.withdraw(vaultB, ownerAddr, "escape");
+    await escape.sign();
+    await submit(provider, escape);
+    expect(await vault.getVault(depositB.txHash, 0)).toBeUndefined();
+
+    // 5. Unpaused: owner signs, then the guardian co-signs, and it goes through.
     await setPaused(false);
-    const redeem = await contract.redeemGiftCard(giftUtxo!);
-    await redeem.sign();
-    await redeem.submit();
-    await waitForTx(provider, redeem.txHash);
-    expect(redeem.txHash).toMatch(/^[0-9a-f]{64}$/);
-  }, 600_000);
+    const both = await vault.withdraw(vaultA, destAddr, "guardian");
+    await both.sign(); // owner (the payer)
+    await both.sign({ signers: guardian }); // guardian
+    expect(both.missing).toHaveLength(0);
+    await submit(provider, both);
+
+    const received = await poll(
+      () => provider.fetchAddressUTxOs(destAddr),
+      (u) => u.length > 0,
+    );
+    const lovelace = received.reduce(
+      (sum, u) => sum + BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0"),
+      0n,
+    );
+    expect(lovelace).toBe(50_000_000n);
+  }, 900_000);
 });

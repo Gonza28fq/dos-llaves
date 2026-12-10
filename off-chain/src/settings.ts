@@ -26,15 +26,16 @@ import {
   settingsTypedScript,
 } from "@contracts-library/meshjs";
 
-import { findSettingsUtxo, type GiftCardProvider, type SettingsRef } from "./contract.js";
+import { findSettingsUtxo, type SettingsRef, type VaultProvider } from "./contract.js";
 
 // Version note: @contracts-library/meshjs (package.json) ships the Settings
 // validator that the on-chain code reads through contracts-library-aiken
 // (../on-chain/aiken.toml). Bump the two together.
 //
 // The protocol's Settings instance, driven through @contracts-library/meshjs
-// (beta). It holds one value, `{ pause_protocol: Bool }`, that the gift card's
-// `redeem` validator reads. Changing it takes two transactions: `propose` writes
+// (beta). It holds one value, `ProtocolSettings { params: { guardian, paused } }`,
+// that the vault validator reads: which key co-signs withdrawals, and whether
+// that path is paused. Changing it takes two transactions: `propose` writes
 // the new value as pending, and `apply` makes it current once `applyDelay` ms
 // have passed since the proposal's validity window closed. The library gives
 // each transaction as Mesh `TxBuilder` parts; this module builds them, the same
@@ -61,7 +62,7 @@ export async function chainTime(fetcher: IFetcher): Promise<number> {
 /**
  * Everything needed to re-derive a Settings instance: its one-shot seed UTxO,
  * the key that may propose and apply changes, and the apply delay. Persist it
- * (see `saveDeployment` in ./node.ts); gift cards are bound to it.
+ * (see `saveDeployment` in ./node.ts); vaults are bound to it.
  */
 export type SettingsDeployment = {
   seedUtxo: { txHash: string; outputIndex: number };
@@ -71,10 +72,17 @@ export type SettingsDeployment = {
   applyDelay: number;
 };
 
-/** The current value and any pending proposal. */
-export type SettingsState = {
+/** The value governed by Settings. */
+export type GuardianValue = {
+  /** Payment key hash of the guardian that co-signs withdrawals. */
+  guardian: string;
+  /** While true, the guardian path is disabled (owners can still escape). */
   paused: boolean;
-  pending: { paused: boolean; applyAfter: number } | null;
+};
+
+/** The current value and any pending proposal. */
+export type SettingsState = GuardianValue & {
+  pending: (GuardianValue & { applyAfter: number }) | null;
 };
 
 /** The contracts-library parameters of a deployment. */
@@ -97,7 +105,7 @@ export function settingsScriptFor(deployment: SettingsDeployment) {
   return settingsTypedScript(settingsParams(deployment));
 }
 
-/** The settings NFT and address the gift card's `redeem` validator reads. */
+/** The settings NFT and address the vault validator reads. */
 export function settingsRefFor(
   deployment: SettingsDeployment,
   networkId: number,
@@ -111,17 +119,22 @@ export function settingsRefFor(
 }
 
 /**
- * `ProtocolSettings { pause_protocol }` as Plutus data: `Constr 0 [Bool]`,
- * where `False` is `Constr 0 []` and `True` is `Constr 1 []`.
+ * `ProtocolSettings { params: GuardianParams { guardian, paused } }` as Plutus
+ * data: `Constr 0 [Constr 0 [ByteArray, Bool]]`, where `False` is `Constr 0 []`
+ * and `True` is `Constr 1 []`.
  */
-export function protocolSettingsData(paused: boolean): Data {
-  return mConStr0([paused ? mConStr1([]) : mConStr0([])]);
+export function protocolSettingsData(value: GuardianValue): Data {
+  if (!/^[0-9a-f]{56}$/.test(value.guardian)) {
+    throw new Error("guardian must be a 28-byte payment key hash in hex");
+  }
+  return mConStr0([mConStr0([value.guardian, value.paused ? mConStr1([]) : mConStr0([])])]);
 }
 
 type PlutusJson = {
   constructor?: number | bigint;
   fields?: PlutusJson[];
   int?: number | bigint;
+  bytes?: string;
 };
 
 /**
@@ -133,12 +146,19 @@ function constrIndex(value: PlutusJson | undefined): number | null {
   return typeof index === "number" || typeof index === "bigint" ? Number(index) : null;
 }
 
-function decodePaused(value: PlutusJson | undefined): boolean {
-  const flag = constrIndex(value?.fields?.[0]);
-  if (constrIndex(value) !== 0 || (flag !== 0 && flag !== 1)) {
+function decodeValue(value: PlutusJson | undefined): GuardianValue {
+  const params = value?.fields?.[0];
+  const guardian = params?.fields?.[0]?.bytes;
+  const flag = constrIndex(params?.fields?.[1]);
+  if (
+    constrIndex(value) !== 0 ||
+    constrIndex(params) !== 0 ||
+    typeof guardian !== "string" ||
+    (flag !== 0 && flag !== 1)
+  ) {
     throw new Error("Settings value is not a ProtocolSettings record");
   }
-  return flag === 1;
+  return { guardian, paused: flag === 1 };
 }
 
 /** Plutus `Option`: `Constr 0 [x]` is Some(x), `Constr 1 []` is None. */
@@ -153,18 +173,18 @@ export function decodeSettings(datumCbor: string): {
 } {
   const json = deserializeDatum<PlutusJson>(datumCbor);
   const [current, next, nextApply] = json.fields ?? [];
-  const paused = decodePaused(current);
+  const value = decodeValue(current);
   const nextValue = decodeOption(next);
   const nextApplyValue = decodeOption(nextApply);
   const pending =
     nextValue && nextApplyValue?.int !== undefined
-      ? { paused: decodePaused(nextValue), applyAfter: Number(nextApplyValue.int) }
+      ? { ...decodeValue(nextValue), applyAfter: Number(nextApplyValue.int) }
       : null;
   return {
-    state: { paused, pending },
+    state: { ...value, pending },
     datum: {
-      current: protocolSettingsData(paused),
-      next: pending ? protocolSettingsData(pending.paused) : null,
+      current: protocolSettingsData(value),
+      next: pending ? protocolSettingsData(pending) : null,
       nextApply: pending ? pending.applyAfter : null,
     },
   };
@@ -180,9 +200,9 @@ function paymentKeyHash(address: string): string {
 export type SettingsInput = {
   /**
    * Reads chain state (UTxOs, protocol parameters, cost models) and submits.
-   * Give the wallet the same provider object (see `GiftCardProvider`).
+   * Give the wallet the same provider object (see `VaultProvider`).
    */
-  provider: GiftCardProvider;
+  provider: VaultProvider;
   /** The wallet that pays, signs, and holds the key that may change Settings. */
   wallet: TxWallet;
   /**
@@ -195,13 +215,13 @@ export type SettingsInput = {
 
 /**
  * Build the transaction that launches a new Settings instance owned by the
- * wallet's key: it spends a wallet UTxO as the one-shot seed, mints the settings
- * NFT and locks it with `{ pause_protocol: paused }`. Returns the built, UNSIGNED
+ * wallet's key (the protocol admin): it spends a wallet UTxO as the one-shot
+ * seed, mints the settings NFT and locks it with `{ guardian, paused }`. Returns the built, UNSIGNED
  * transaction (`await built.sign()` then `await built.submit()`) and the
  * deployment to persist once it is submitted.
  */
 export async function launchSettings(
-  input: SettingsInput & { applyDelay?: number; paused?: boolean },
+  input: SettingsInput & { guardian: string; applyDelay?: number; paused?: boolean },
 ): Promise<{ built: BuiltTx; deployment: SettingsDeployment }> {
   const builder = new TxBuilder({ network: input.network, provider: input.provider });
   const { utxos, changeAddress } = await builder.readPayer(input.wallet);
@@ -219,7 +239,10 @@ export async function launchSettings(
     script: settingsScriptFor(deployment),
     seedUtxo: toMeshUtxo(seed),
     datum: {
-      current: protocolSettingsData(input.paused ?? false),
+      current: protocolSettingsData({
+        guardian: input.guardian,
+        paused: input.paused ?? false,
+      }),
       next: null,
       nextApply: null,
     },
@@ -262,16 +285,21 @@ export class ProtocolSettings {
   }
 
   /**
-   * Build the transaction that proposes `{ pause_protocol: paused }`, valid
-   * from `now` (default: the chain's). Returns the built, UNSIGNED transaction
-   * and the earliest time (POSIX ms) it can be applied.
+   * Build the transaction that proposes a change (pause/unpause, or rotate the
+   * guardian), valid from `now` (default: the chain's). Fields left out keep
+   * their current value. Returns the built, UNSIGNED transaction and the
+   * earliest time (POSIX ms) it can be applied.
    */
-  async proposePaused(
-    paused: boolean,
+  async propose(
+    change: Partial<GuardianValue>,
     now?: number,
   ): Promise<{ built: BuiltTx; applyAfter: number }> {
     const validFrom = now ?? (await chainTime(this.input.provider));
-    const { utxo, datum } = await this.fetch();
+    const { utxo, datum, state } = await this.fetch();
+    const newValue: GuardianValue = {
+      guardian: change.guardian ?? state.guardian,
+      paused: change.paused ?? state.paused,
+    };
     const timing = {
       validFrom,
       applyDelay: this.deployment.applyDelay,
@@ -282,7 +310,7 @@ export class ProtocolSettings {
       script: settingsScriptFor(this.deployment),
       settingsUtxo: utxo,
       datum,
-      newValue: protocolSettingsData(paused),
+      newValue: protocolSettingsData(newValue),
       proposeAuth: { kind: "key", hash: this.deployment.authKeyHash },
     });
     const built = await this.builder.build(parts, { payer: this.input.wallet });

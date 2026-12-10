@@ -21,5 +21,5 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
-  generated project. Replace it with your own protocol's spec.
+- [`vault.md`](vault.md): the Dos Llaves vault (owner + guardian, escape hatch,
+  guardian named by a contracts-library Settings instance).

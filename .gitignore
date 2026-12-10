@@ -23,3 +23,6 @@ off-chain/.env
 # OS
 .DS_Store
 Thumbs.db
+
+# Aiken writes the blueprint here before `just build` copies it to blueprint/
+on-chain/plutus.json

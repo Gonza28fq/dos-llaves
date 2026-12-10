@@ -1,85 +1,41 @@
-import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
+import { hasBundledBlueprint, paymentKeyHash, type SettingsRef } from "./contract.js";
 import {
-  createGiftCardContractFromEnv,
+  createVaultFromEnv,
   createWalletFromEnv,
   DEPLOYMENT_FILE,
-  type GiftCardEnv,
   loadDeployment,
   loadEnv,
   resolveNetwork,
   saveDeployment,
   topupOnDevnet,
+  type VaultEnv,
   waitForTx,
   waitUntil,
 } from "./node.js";
-import { launchSettings } from "./settings.js";
+import { type GuardianValue, launchSettings } from "./settings.js";
 
-// Runnable entry point for `just dev` / `npm start` and the Settings and gift
-// card commands. It submits real transactions when the blueprint is bundled and
-// the required environment variables are present, and degrades to guidance
-// otherwise. The blueprint is bundled from ../blueprint/plutus.json before this
-// runs (the npm "pre" hooks call scripts/bundle-blueprint.mjs).
+// Command line for the protocol admin and for owners who don't use the
+// frontend. Submits to the local devnet when INDEXER_URL is set in ../.env,
+// else to Demeter (DEMETER_API_KEY). Needs MNEMONIC (.env.local) either way.
 //
-//   npm start                                 # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init [delayMs] # launch the Settings instance
-//   npx tsx src/cli.ts pause | unpause         # propose + apply the pause flag
-//   npx tsx src/cli.ts create <name> <lovelace>
-//   npx tsx src/cli.ts redeem <createTxHash>
+//   status                              blueprint, env, vault address, settings
+//   whoami                              this wallet's address and key hash
+//   settings-init <guardianPkh> [delay] launch Settings (admin = this wallet)
+//   pause | unpause                     propose + apply the paused flag
+//   set-guardian <pkh>                  propose + apply a new guardian
+//   deposit <ada> <unlockMin> <escapeMin>  lock ADA in a vault you own
+//   vaults                              list your vaults
+//   escape <txHash#index> [address]     withdraw alone after escape_at
 
-async function printStatus(): Promise<void> {
+const MS_PER_MIN = 60_000;
+
+function requireEnv(): VaultEnv {
   if (!hasBundledBlueprint()) {
-    console.log("No blueprint bundled.");
-    console.log(
-      "Build the on-chain component first:  just -f ../on-chain/Justfile build",
-    );
-    return;
-  }
-
-  const { giftCard, redeem } = getBundledValidators();
-  console.log("Bundled on-chain blueprint:");
-  console.log(`  gift_card (mint):  ${giftCard.length} hex chars`);
-  console.log(`  redeem    (spend): ${redeem.length} hex chars`);
-  console.log("");
-
-  const env = loadEnv();
-  if (!env.ok) {
-    console.log("To submit transactions, set the following (see .env.example):");
-    for (const key of env.missing) console.log(`  - ${key}`);
-    return;
-  }
-
-  const deployment = loadDeployment();
-  if (deployment === null) {
-    console.log("Environment ready. No Settings instance yet; launch one with:");
-    console.log("  npx tsx src/cli.ts settings-init");
-    return;
-  }
-  const { settings } = await createGiftCardContractFromEnv({ env: env.env, deployment });
-  try {
-    const state = await settings.read();
-    console.log(`Settings: pause_protocol = ${state.paused}`);
-    if (state.pending) {
-      const at = new Date(state.pending.applyAfter).toISOString();
-      console.log(`  pending: pause_protocol = ${state.pending.paused} (apply after ${at})`);
-    }
-  } catch (err) {
-    console.log(err instanceof Error ? err.message : String(err));
-  }
-}
-
-function requireEnv(): GiftCardEnv {
-  if (!hasBundledBlueprint()) {
-    throw new Error(
-      "No blueprint bundled. Build on-chain first: " +
-        "just -f ../on-chain/Justfile build",
-    );
+    throw new Error("No blueprint bundled. Run `just build` at the project root first.");
   }
   const env = loadEnv();
   if (!env.ok) {
-    throw new Error(
-      `Missing required configuration: ${env.missing.join(", ")}. ` +
-        "See .env.example.",
-    );
+    throw new Error(`Missing configuration: ${env.missing.join(", ")}. See .env.example.`);
   }
   return env.env;
 }
@@ -89,157 +45,204 @@ async function connect() {
   const deployment = loadDeployment();
   if (deployment === null) {
     throw new Error(
-      `No Settings instance (${DEPLOYMENT_FILE} missing). Launch one first: ` +
-        "npx tsx src/cli.ts settings-init",
+      `No Settings instance (${DEPLOYMENT_FILE} missing). ` +
+        "Launch one first: just settings-init <guardianPkh>",
     );
   }
-  return createGiftCardContractFromEnv({ env, deployment });
+  return createVaultFromEnv({ env, deployment });
 }
 
-async function settingsInit(applyDelay: number): Promise<void> {
+function printRef(ref: SettingsRef, vaultAddress: string): void {
+  console.log(`  vault address:     ${vaultAddress}`);
+  console.log(`  settings policy:   ${ref.policyId}`);
+  console.log(`  settings address:  ${ref.address}`);
+}
+
+async function status(): Promise<void> {
+  if (!hasBundledBlueprint()) {
+    console.log("No blueprint bundled. Run `just build` at the project root.");
+    return;
+  }
+  const env = loadEnv();
+  if (!env.ok) {
+    console.log("To submit transactions, set (see .env.example):");
+    for (const key of env.missing) console.log(`  - ${key}`);
+    return;
+  }
+  if (loadDeployment() === null) {
+    console.log("Environment ready. No Settings yet: just settings-init <guardianPkh>");
+    return;
+  }
+  const { contract, settings } = await connect();
+  console.log(`Network: ${env.env.network}${env.env.provider.kind === "yaci" ? " (devnet)" : ""}`);
+  printRef(settings.ref, contract.address);
+  const s = await settings.read();
+  console.log(`  guardian:          ${s.guardian}`);
+  console.log(`  paused:            ${s.paused}`);
+  if (s.pending) {
+    const at = new Date(s.pending.applyAfter).toISOString();
+    console.log(`  pending:           guardian=${s.pending.guardian} paused=${s.pending.paused} (after ${at})`);
+  }
+}
+
+async function whoami(): Promise<void> {
+  const { wallet } = await createWalletFromEnv(requireEnv());
+  const address = await wallet.getChangeAddress();
+  console.log(`address:  ${address}`);
+  console.log(`key hash: ${paymentKeyHash(address)}`);
+}
+
+async function settingsInit(guardian: string, applyDelay: number): Promise<void> {
   const env = requireEnv();
   const { wallet, provider } = await createWalletFromEnv(env);
-
-  // On a local devnet, top the wallet up from the faucet so a fresh wallet has
-  // funds + collateral. Amount is in ADA. No-op (and not needed) on Blockfrost.
   const address = await wallet.getChangeAddress();
   if (await topupOnDevnet(provider, address, "10000")) {
-    console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
+    console.log("Funded the wallet from the devnet faucet.");
   }
-
   const { built, deployment } = await launchSettings({
     provider,
     wallet,
     network: await resolveNetwork(env, provider),
+    guardian,
     applyDelay,
   });
   await built.sign();
   await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, address);
+  await waitForTx(provider, built.txHash, address);
   saveDeployment(deployment);
-
-  console.log("Settings launched with pause_protocol = false.");
-  console.log(`  tx: ${txHash}`);
-  console.log(`  saved to ${DEPLOYMENT_FILE}; gift cards are bound to it.`);
+  console.log(`Settings launched (guardian ${guardian}, not paused).`);
+  console.log(`  tx: ${built.txHash}`);
+  console.log(`  saved to ${DEPLOYMENT_FILE}; vaults are bound to it.`);
 }
 
-async function setPaused(paused: boolean): Promise<void> {
+async function change(target: Partial<GuardianValue>): Promise<void> {
   const { settings, provider, wallet } = await connect();
   const address = await wallet.getChangeAddress();
+  const state = await settings.read();
+  const wanted: GuardianValue = {
+    guardian: target.guardian ?? state.guardian,
+    paused: target.paused ?? state.paused,
+  };
+  const same = (v: GuardianValue) => v.guardian === wanted.guardian && v.paused === wanted.paused;
 
   // The settings validator rejects a proposal that doesn't change the value.
-  const state = await settings.read();
-  if (state.paused === paused && state.pending === null) {
-    console.log(`Already pause_protocol = ${paused}; nothing to do.`);
+  if (same(state) && state.pending === null) {
+    console.log("Already set; nothing to do.");
     return;
   }
 
   let applyAfter: number;
-  if (state.pending?.paused === paused) {
+  if (state.pending && same(state.pending)) {
     applyAfter = state.pending.applyAfter;
-    console.log(`pause_protocol = ${paused} is already proposed; applying it.`);
+    console.log("Already proposed; applying it.");
   } else {
-    const proposal = await settings.proposePaused(paused);
+    const proposal = await settings.propose(wanted);
     await proposal.built.sign();
     await proposal.built.submit();
-    const proposeTx = proposal.built.txHash;
-    console.log(`Proposed pause_protocol = ${paused}.`);
-    console.log(`  tx: ${proposeTx}`);
-    await waitForTx(provider, proposeTx, address);
+    console.log(`Proposed guardian=${wanted.guardian} paused=${wanted.paused}`);
+    console.log(`  tx: ${proposal.built.txHash}`);
+    await waitForTx(provider, proposal.built.txHash, address);
     applyAfter = proposal.applyAfter;
   }
 
-  console.log(`Waiting until ${new Date(applyAfter).toISOString()} to apply it…`);
+  console.log(`Waiting until ${new Date(applyAfter).toISOString()} to apply…`);
   await waitUntil(provider, applyAfter);
-
   const apply = await settings.apply();
   await apply.sign();
   await apply.submit();
-  const applyTx = apply.txHash;
-  await waitForTx(provider, applyTx, address);
-  console.log(`Applied: pause_protocol = ${paused}.`);
-  console.log(`  tx: ${applyTx}`);
+  await waitForTx(provider, apply.txHash, address);
+  console.log("Applied.");
+  console.log(`  tx: ${apply.txHash}`);
 }
 
-async function create(tokenName: string, lovelace: string): Promise<void> {
+async function deposit(ada: string, unlockMin: number, escapeMin: number): Promise<void> {
   const { contract, wallet, provider } = await connect();
-
   const address = await wallet.getChangeAddress();
-  const topped = await topupOnDevnet(provider, address, "10000"); // 10,000 ADA
-  if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
-
-  const built = await contract.createGiftCard(tokenName, { lovelace: BigInt(lovelace) });
-  await built.sign(); // the wallet signs
-  await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, address);
-
-  console.log(`Gift card "${tokenName}" created.`);
-  console.log(`  tx: ${txHash}`);
-  console.log("Redeem it with:");
-  console.log(`  npx tsx src/cli.ts redeem ${txHash}`);
-}
-
-async function redeem(createTxHash: string): Promise<void> {
-  const { contract, provider, wallet } = await connect();
-
-  const giftCardUtxo = await contract.getGiftCardUtxo(createTxHash);
-  if (giftCardUtxo === undefined) {
-    throw new Error(
-      `No gift-card UTxO (output with an inline datum) found in tx ${createTxHash}.`,
-    );
+  if (await topupOnDevnet(provider, address, "10000")) {
+    console.log("Funded the wallet from the devnet faucet.");
   }
-
-  const built = await contract.redeemGiftCard(giftCardUtxo);
+  const now = Date.now();
+  const unlockAt = now + unlockMin * MS_PER_MIN;
+  const built = await contract.deposit({
+    owner: paymentKeyHash(address),
+    unlockAt,
+    escapeAt: unlockAt + escapeMin * MS_PER_MIN,
+    lovelace: BigInt(Math.round(Number(ada) * 1_000_000)),
+  });
   await built.sign();
   await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, await wallet.getChangeAddress());
+  await waitForTx(provider, built.txHash, address);
+  console.log(`Vault created with ${ada} ADA.`);
+  console.log(`  ref: ${built.txHash}#0`);
+}
 
-  console.log("Gift card redeemed; assets released to your wallet.");
-  console.log(`  tx: ${txHash}`);
+async function vaults(): Promise<void> {
+  const { contract, wallet } = await connect();
+  const owner = paymentKeyHash(await wallet.getChangeAddress());
+  const list = await contract.listVaults(owner);
+  if (list.length === 0) console.log("No vaults.");
+  for (const v of list) {
+    const ada = Number(v.lovelace) / 1_000_000;
+    console.log(
+      `${v.utxo.input.txHash}#${v.utxo.input.outputIndex}  ${ada} ADA  ` +
+        `unlock ${new Date(v.datum.unlockAt).toISOString()}  ` +
+        `escape ${new Date(v.datum.escapeAt).toISOString()}`,
+    );
+  }
+}
+
+async function escape(ref: string, destination?: string): Promise<void> {
+  const { contract, wallet, provider } = await connect();
+  const [txHash, index] = ref.split("#");
+  const vault = await contract.getVault(txHash ?? "", Number(index ?? "0"));
+  if (vault === undefined) throw new Error(`No vault at ${ref}`);
+  const address = await wallet.getChangeAddress();
+  const built = await contract.withdraw(vault, destination ?? address, "escape");
+  await built.sign();
+  await built.submit();
+  await waitForTx(provider, built.txHash);
+  console.log("Escaped: vault withdrawn without the guardian.");
+  console.log(`  tx: ${built.txHash}`);
+}
+
+function minutes(value: string | undefined, name: string): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${name} must be minutes >= 0`);
+  return n;
 }
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
-
   switch (command) {
     case undefined:
     case "status":
-      await printStatus();
-      break;
+      return status();
+    case "whoami":
+      return whoami();
     case "settings-init": {
-      const delay = Number(args[0] ?? "0");
-      if (!Number.isSafeInteger(delay) || delay < 0) {
-        throw new Error("usage: settings-init [applyDelayMs]");
+      const delay = Number(args[1] ?? "0");
+      if (!args[0] || !Number.isSafeInteger(delay) || delay < 0) {
+        throw new Error("usage: settings-init <guardianPkh> [applyDelayMs]");
       }
-      await settingsInit(delay);
-      break;
+      return settingsInit(args[0], delay);
     }
     case "pause":
-      await setPaused(true);
-      break;
+      return change({ paused: true });
     case "unpause":
-      await setPaused(false);
-      break;
-    case "create":
-      if (args.length < 2) {
-        throw new Error("usage: create <tokenName> <lovelace>");
-      }
-      await create(args[0]!, args[1]!);
-      break;
-    case "redeem":
-      if (args.length < 1) {
-        throw new Error("usage: redeem <createTxHash>");
-      }
-      await redeem(args[0]!);
-      break;
+      return change({ paused: false });
+    case "set-guardian":
+      if (!args[0]) throw new Error("usage: set-guardian <pkh>");
+      return change({ guardian: args[0] });
+    case "deposit":
+      if (!args[0]) throw new Error("usage: deposit <ada> <unlockMin> <escapeMin>");
+      return deposit(args[0], minutes(args[1], "unlockMin"), minutes(args[2], "escapeMin"));
+    case "vaults":
+      return vaults();
+    case "escape":
+      if (!args[0]) throw new Error("usage: escape <txHash#index> [address]");
+      return escape(args[0], args[1]);
     default:
-      throw new Error(
-        `Unknown command "${command}". ` +
-          "Use: status | settings-init | pause | unpause | create | redeem",
-      );
+      throw new Error(`Unknown command "${command}".`);
   }
 }
 

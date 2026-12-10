@@ -1,147 +1,139 @@
 import {
   applyParamsToScript,
-  builtinByteString,
-  BuiltinByteString,
-  BuiltTx,
+  type BuiltTx,
+  deserializeAddress,
   deserializeDatum,
-  IFetcher,
-  Integer,
-  ISubmitter,
-  List,
+  guard,
+  type IFetcher,
+  type ISubmitter,
   mConStr0,
   mConStr1,
-  mint,
-  NetworkInput,
+  type NetworkInput,
   output,
-  outputReference,
   referenceInput,
-  resolveScriptHash,
   spend,
-  stringToHex,
   TxBuilder,
-  TxWallet,
-  UTxO,
+  type TxPart,
+  type TxWallet,
+  type UTxO,
+  validity,
 } from "@meshsdk/core";
 
 import { bundledBlueprint } from "./blueprint.generated.js";
 
-// Core, framework-agnostic bindings for the GiftCard contract, gated by the
-// contracts-library Settings protocol (beta). This module has no Node-only
-// dependencies (no `fs`), so it is safe to import in a browser frontend as well
-// as a backend. The on-chain blueprint is bundled in at build time from
-// ../blueprint/plutus.json (see scripts/bundle-blueprint.mjs), so the contract
-// always knows its validators — consumers never supply them.
+// Framework-agnostic bindings for the Dos Llaves vault (see ../../spec/vault.md).
+// No Node-only dependencies: safe to import from a browser frontend or from the
+// guardian service. The blueprint is bundled at build time from
+// ../blueprint/plutus.json (scripts/bundle-blueprint.mjs).
 //
-// The `redeem` validator reads the Settings UTxO (a reference input) and
-// refuses to release a gift card while `pause_protocol` is true. Which Settings
-// instance it reads is fixed by its parameters (`SettingsRef`).
+// One vault = one UTxO at the vault address with an inline VaultDatum. It is
+// spent either
+//   • WithGuardian: owner + guardian sign, Settings read as a reference input,
+//     protocol not paused, after unlock_at; or
+//   • Escape: owner alone, after escape_at; Settings is not read.
 
-/** Plutus language version the on-chain validators are compiled to. */
 export const LANGUAGE_VERSION = "V3" as const;
 
-/**
- * Shape of the CIP-57 blueprint produced by the on-chain `aiken build`. Only
- * the fields this library reads are named; the index signatures tolerate the
- * many other fields a real plutus.json carries (preamble, redeemer, datum, …).
- */
 export type Blueprint = {
   validators: { title: string; compiledCode: string; [key: string]: unknown }[];
   [key: string]: unknown;
 };
 
-/** The two compiled validators the GiftCard flow needs. */
-export type GiftCardValidators = {
-  /** Compiled code of the `gift_card` minting policy. */
-  giftCard: string;
-  /** Compiled code of the `redeem` spending validator. */
-  redeem: string;
-};
-
-/** A reference to the seed UTxO that parameterises a gift card. */
-export type SeedUtxo = {
-  txHash: string;
-  outputIndex: number;
-};
-
-/**
- * The Settings instance the gift cards are gated by: the settings NFT
- * (policy id + hex token name) and the address of the UTxO holding it. See
- * `settingsRefFor` in ./settings.ts.
- */
+/** The settings NFT (policy id + hex token name) and the address holding it. */
 export type SettingsRef = {
   policyId: string;
   tokenName: string;
   address: string;
 };
 
-/**
- * The parameterised scripts and derived identifiers for a single gift card.
- * Useful on a frontend to display the policy id / script address without
- * building a transaction.
- */
-export type GiftCardScripts = {
-  giftCardScript: string;
-  policyId: string;
-  redeemScript: string;
-  redeemAddress: string;
-  /** The full asset unit (policy id + hex token name) of the gift-card token. */
-  unit: string;
+/** The decoded inline datum of a vault UTxO. Times are POSIX ms. */
+export type VaultDatum = {
+  owner: string;
+  unlockAt: number;
+  escapeAt: number;
 };
 
-// Aiken prefixes validator titles with their module name, e.g.
-// "giftcard.gift_card.mint". We match on the "<validator>.<purpose>" suffix so
-// the lookup is independent of the module (file) name.
+/** A vault on chain: its UTxO and decoded datum. */
+export type Vault = {
+  utxo: UTxO;
+  datum: VaultDatum;
+  lovelace: bigint;
+};
+
+export type WithdrawPath = "guardian" | "escape";
+
+/** Reads chain state and submits. Every Mesh provider is both. */
+export type VaultProvider = IFetcher & ISubmitter;
+
 export function findValidator(blueprint: Blueprint, suffix: string): string {
-  const validator = blueprint.validators.find(
-    (v) => v.title === suffix || v.title.endsWith(`.${suffix}`),
+  const v = blueprint.validators.find(
+    (x) => x.title === suffix || x.title.endsWith(`.${suffix}`),
   );
-  if (!validator) {
-    const known = blueprint.validators.map((v) => v.title).join(", ");
-    throw new Error(
-      `Validator "${suffix}" not found in blueprint. Available: ${known}`,
-    );
+  if (!v) {
+    const known = blueprint.validators.map((x) => x.title).join(", ");
+    throw new Error(`Validator "${suffix}" not found in blueprint. Available: ${known}`);
   }
-  return validator.compiledCode;
+  return v.compiledCode;
 }
 
-/** Pull the gift_card (mint) and redeem (spend) validators out of a blueprint. */
-export function getGiftCardValidators(blueprint: Blueprint): GiftCardValidators {
-  return {
-    giftCard: findValidator(blueprint, "gift_card.mint"),
-    redeem: findValidator(blueprint, "redeem.spend"),
-  };
-}
-
-/** The blueprint inlined at build time, or null if none was bundled. */
 export { bundledBlueprint };
 
-/** Whether a blueprint was bundled into this build. */
 export function hasBundledBlueprint(): boolean {
   return bundledBlueprint !== null;
 }
 
-/**
- * The GiftCard validators bundled at build time. Throws if none was bundled —
- * build the on-chain component and run the off-chain `just build`.
- */
-export function getBundledValidators(): GiftCardValidators {
+/** Compiled code of the (unparameterised) vault validator. */
+export function vaultValidatorCode(): string {
   if (bundledBlueprint === null) {
     throw new Error(
-      "No blueprint was bundled into this build. Build the on-chain component " +
-        "(its `just build` writes ../blueprint/plutus.json), then run the " +
-        "off-chain `just build`.",
+      "No blueprint bundled. Build on-chain first (`just build` at the project root).",
     );
   }
-  return getGiftCardValidators(bundledBlueprint);
+  return findValidator(bundledBlueprint, "vault.spend");
 }
 
-/**
- * Where the contracts read the chain and send transactions. Every Mesh
- * provider (BlockfrostProvider, YaciProvider, ...) is both. Give a MeshWallet
- * the same provider object: its UTxO reads are cached for 10 s, and a submit
- * clears that cache.
- */
-export type GiftCardProvider = IFetcher & ISubmitter;
+/** The vault script bound to one Settings instance. */
+export function vaultScript(settings: SettingsRef) {
+  return {
+    code: applyParamsToScript(vaultValidatorCode(), [settings.policyId, settings.tokenName]),
+    version: LANGUAGE_VERSION,
+  };
+}
+
+/** VaultDatum as Plutus data: Constr 0 [owner, unlock_at, escape_at]. */
+export function vaultDatumData(d: VaultDatum) {
+  return mConStr0([d.owner, d.unlockAt, d.escapeAt]);
+}
+
+type PlutusJson = {
+  constructor?: number | bigint;
+  fields?: PlutusJson[];
+  int?: number | bigint;
+  bytes?: string;
+};
+
+/** Decode a vault's inline datum (CBOR hex). Throws if it is not a VaultDatum. */
+export function decodeVaultDatum(cbor: string): VaultDatum {
+  const json = deserializeDatum<PlutusJson>(cbor);
+  const [owner, unlock, escape] = json.fields ?? [];
+  if (
+    Number(json.constructor) !== 0 ||
+    typeof owner?.bytes !== "string" ||
+    owner.bytes.length !== 56 ||
+    unlock?.int === undefined ||
+    escape?.int === undefined
+  ) {
+    throw new Error("Not a VaultDatum");
+  }
+  return { owner: owner.bytes, unlockAt: Number(unlock.int), escapeAt: Number(escape.int) };
+}
+
+/** The payment key hash of a base/enterprise address. */
+export function paymentKeyHash(address: string): string {
+  const { pubKeyHash } = deserializeAddress(address);
+  if (!pubKeyHash) throw new Error("Address has no payment key");
+  return pubKeyHash;
+}
 
 /** The UTxO holding the settings NFT, or undefined if it isn't on chain. */
 export async function findSettingsUtxo(
@@ -155,194 +147,145 @@ export async function findSettingsUtxo(
   return utxos.find((u) => u.output.plutusData !== undefined);
 }
 
-/**
- * The lovelace and assets to lock in a gift card, by unit (policy id + hex
- * asset name); amounts are bigint, e.g. `{ lovelace: 5_000_000n }`.
- */
-export type GiftValue = { lovelace?: bigint } & Record<string, bigint>;
+function lovelaceOf(utxo: UTxO): bigint {
+  const a = utxo.output.amount.find((x) => x.unit === "lovelace");
+  return BigInt(a?.quantity ?? "0");
+}
 
-export type GiftCardContractInput = {
-  /** Reads chain state (UTxOs, protocol parameters, cost models) and submits. */
-  provider: GiftCardProvider;
-  /**
-   * The network transactions are built for: "preview", "preprod", "mainnet",
-   * or a devnet's `customNetwork(...)`. Every address is checked against it.
-   */
+export type VaultContractInput = {
+  provider: VaultProvider;
+  /** "preview" | "preprod" | "mainnet" or a devnet's customNetwork(...). */
   network: NetworkInput;
-  /** The wallet that pays, gets the change, and signs. */
+  /** The wallet that pays fees and gets the change (the owner, in the frontend). */
   wallet: TxWallet;
-  /** The Settings instance that can pause redemptions. */
+  /** The Settings instance that names the guardian and can pause it. */
   settings: SettingsRef;
 };
 
-export class GiftCardContract {
-  private readonly provider: GiftCardProvider;
+export class VaultContract {
+  readonly settings: SettingsRef;
+  readonly address: string;
+  private readonly provider: VaultProvider;
   private readonly wallet: TxWallet;
-  private readonly settings: SettingsRef;
   private readonly builder: TxBuilder;
-  private readonly giftCardCompiledCode: string;
-  private readonly redeemCompiledCode: string;
+  private readonly script: ReturnType<typeof vaultScript>;
 
-  constructor(input: GiftCardContractInput) {
+  constructor(input: VaultContractInput) {
     this.provider = input.provider;
     this.wallet = input.wallet;
     this.settings = input.settings;
-    // One builder builds every gift-card transaction. It reads protocol
-    // parameters and cost models from the provider, and works out the scripts'
-    // execution units with Mesh's local evaluator.
     this.builder = new TxBuilder({ network: input.network, provider: input.provider });
-    const validators = getBundledValidators();
-    this.giftCardCompiledCode = validators.giftCard;
-    this.redeemCompiledCode = validators.redeem;
+    this.script = vaultScript(input.settings);
+    this.address = this.builder.scriptAddress(this.script);
   }
 
-  /** Apply the (token name, seed UTxO) parameters to the one-shot mint policy. */
-  private giftCardCbor(
-    tokenNameHex: string,
-    utxoTxHash: string,
-    utxoTxId: number,
-  ): string {
-    return applyParamsToScript(
-      this.giftCardCompiledCode,
-      [builtinByteString(tokenNameHex), outputReference(utxoTxHash, utxoTxId)],
-      "JSON",
-    );
-  }
-
-  /**
-   * Apply the (token name, policy id, settings policy, settings token name)
-   * parameters to the redeem spend script.
-   */
-  private redeemCbor(tokenNameHex: string, policyId: string): string {
-    return applyParamsToScript(this.redeemCompiledCode, [
-      tokenNameHex,
-      policyId,
-      this.settings.policyId,
-      this.settings.tokenName,
-    ]);
-  }
-
-  /**
-   * Derive the parameterised scripts, policy id, and redeem address for a gift
-   * card seeded by `seedUtxo`. Pure: no wallet or network access, so it is safe
-   * to call from a frontend to preview an address.
-   */
-  getScripts(tokenName: string, seedUtxo: SeedUtxo): GiftCardScripts {
-    const tokenNameHex = stringToHex(tokenName);
-    const giftCardScript = this.giftCardCbor(
-      tokenNameHex,
-      seedUtxo.txHash,
-      seedUtxo.outputIndex,
-    );
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-    return {
-      giftCardScript,
-      policyId,
-      redeemScript,
-      redeemAddress: this.builder.scriptAddress({
-        code: redeemScript,
-        version: LANGUAGE_VERSION,
-      }),
-      unit: policyId + tokenNameHex,
-    };
-  }
-
-  /**
-   * Build a transaction that mints a unique gift-card token and locks
-   * `giftValue` at the redeem script address. Creating works while the
-   * protocol is paused; only redeeming is gated. Returns the built, UNSIGNED
-   * transaction: `await built.sign()` then `await built.submit()` (the wallet
-   * signs), or hand `built.tx` to your own signer.
-   */
-  createGiftCard = async (
-    tokenName: string,
-    giftValue: GiftValue,
-  ): Promise<BuiltTx> => {
-    // The one-shot policy is parameterised by a UTxO the transaction spends,
-    // so the token can never be minted again: take one of the wallet's.
-    const { utxos } = await this.builder.readPayer(this.wallet);
-    const seed = utxos[0];
-    if (seed === undefined) throw new Error("No UTxOs found in wallet");
-    const tokenNameHex = stringToHex(tokenName);
-    const { giftCardScript, redeemAddress, unit } = this.getScripts(tokenName, seed);
-
+  /** Lock `lovelace` in a new vault owned by `owner` (a payment key hash). */
+  deposit = async (params: VaultDatum & { lovelace: bigint }): Promise<BuiltTx> => {
+    if (params.escapeAt < params.unlockAt) {
+      throw new Error("escapeAt must not be before unlockAt");
+    }
     return this.builder.build(
       [
-        spend.pubKey({ utxo: seed, label: "seed" }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr0([]) },
-          assets: { [tokenNameHex]: 1n },
-        }),
         output({
-          address: redeemAddress,
-          value: { ...giftValue, [unit]: 1n },
-          // The redeem side re-derives the scripts from this datum.
-          datum: {
-            type: "inline",
-            data: [seed.txHash, seed.outputIndex, tokenNameHex],
-          },
-          label: "giftCard",
+          address: this.address,
+          value: { lovelace: params.lovelace },
+          datum: { type: "inline", data: vaultDatumData(params) },
+          label: "vault",
         }),
       ],
       { payer: this.wallet },
     );
   };
 
+  /** Every vault at the script address, optionally only those of `owner`. */
+  listVaults = async (owner?: string): Promise<Vault[]> => {
+    const utxos = await this.provider.fetchAddressUTxOs(this.address);
+    const vaults: Vault[] = [];
+    for (const utxo of utxos) {
+      if (!utxo.output.plutusData) continue;
+      let datum: VaultDatum;
+      try {
+        datum = decodeVaultDatum(utxo.output.plutusData);
+      } catch {
+        continue; // not a vault (someone sent junk to the address)
+      }
+      if (owner === undefined || datum.owner === owner) {
+        vaults.push({ utxo, datum, lovelace: lovelaceOf(utxo) });
+      }
+    }
+    return vaults;
+  };
+
+  /** The vault at `txHash#outputIndex`, or undefined if spent / not a vault. */
+  getVault = async (txHash: string, outputIndex: number): Promise<Vault | undefined> => {
+    const all = await this.listVaults();
+    return all.find(
+      (v) => v.utxo.input.txHash === txHash && v.utxo.input.outputIndex === outputIndex,
+    );
+  };
+
   /**
-   * Build a transaction that burns a gift-card token and releases the locked
-   * assets to the wallet. The Settings UTxO is attached as a reference input;
-   * the build fails script evaluation while the protocol is paused.
-   * `giftCardUtxo` is the UTxO sitting at the redeem script address (see
-   * `getGiftCardUtxo`). Returns the built, UNSIGNED transaction, as
-   * `createGiftCard` does.
+   * Build a withdrawal of the whole vault to `destination`. Returns the built,
+   * UNSIGNED transaction. On the guardian path it needs two signatures: the
+   * owner's (`built.sign()` with the wallet) and the guardian's (the guardian
+   * service adds it after reviewing the transaction). The escape path only
+   * needs the owner's.
    */
-  redeemGiftCard = async (giftCardUtxo: UTxO): Promise<BuiltTx> => {
-    const settingsUtxo = await findSettingsUtxo(this.provider, this.settings);
-    if (settingsUtxo === undefined) {
+  withdraw = async (
+    vault: Vault,
+    destination: string,
+    path: WithdrawPath,
+  ): Promise<BuiltTx> => {
+    const deadline =
+      path === "escape"
+        ? Math.max(vault.datum.unlockAt, vault.datum.escapeAt)
+        : vault.datum.unlockAt;
+    if (deadline >= Date.now()) {
       throw new Error(
-        `Settings UTxO not found at ${this.settings.address}. ` +
-          "Launch the Settings instance first (`just settings-init`).",
+        `Vault not open on the ${path} path until ${new Date(deadline + 1).toISOString()}`,
       );
     }
 
-    const inlineDatum = deserializeDatum<List>(
-      giftCardUtxo.output.plutusData!,
-    ).list;
-    const paramTxHash = (inlineDatum[0] as BuiltinByteString).bytes;
-    const paramTxId = Number((inlineDatum[1] as Integer).int);
-    const tokenNameHex = (inlineDatum[2] as BuiltinByteString).bytes;
+    const parts: TxPart[] = [
+      spend.plutus({
+        utxo: vault.utxo,
+        script: this.script,
+        redeemer: { data: path === "guardian" ? mConStr0([]) : mConStr1([]) },
+        label: "vault",
+      }),
+      output({
+        address: destination,
+        value: { lovelace: vault.lovelace },
+        label: "destination",
+      }),
+      guard.pubKey({ keyHash: vault.datum.owner }),
+      // The validator needs the range to start strictly after the deadline.
+      validity({ from: deadline + 1 }),
+    ];
 
-    const giftCardScript = this.giftCardCbor(tokenNameHex, paramTxHash, paramTxId);
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-
-    return this.builder.build(
-      [
-        spend.plutus({
-          utxo: giftCardUtxo,
-          script: { code: redeemScript, version: LANGUAGE_VERSION },
-          redeemer: { data: "" },
-          label: "giftCard",
-        }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr1([]) },
-          assets: { [tokenNameHex]: -1n },
-        }),
+    if (path === "guardian") {
+      const settingsUtxo = await findSettingsUtxo(this.provider, this.settings);
+      if (settingsUtxo === undefined) {
+        throw new Error(`Settings UTxO not found at ${this.settings.address}`);
+      }
+      const guardian = guardianFromSettingsUtxo(settingsUtxo);
+      parts.push(
         referenceInput({ utxo: settingsUtxo, label: "settings" }),
-      ],
-      { payer: this.wallet },
-    );
-  };
+        guard.pubKey({ keyHash: guardian }),
+      );
+    }
 
-  /**
-   * Find the gift-card UTxO produced by a `createGiftCard` transaction: the
-   * output carrying an inline datum (the one locked at the redeem address).
-   */
-  getGiftCardUtxo = async (txHash: string): Promise<UTxO | undefined> => {
-    const utxos = await this.provider.fetchUTxOs(txHash);
-    return utxos.find((u) => u.output.plutusData !== undefined);
+    return this.builder.build(parts, { payer: this.wallet });
   };
+}
+
+/**
+ * The guardian key hash in a Settings UTxO's datum: SettingsDatum.current =
+ * ProtocolSettings { params: GuardianParams { guardian, paused } }.
+ */
+export function guardianFromSettingsUtxo(utxo: UTxO): string {
+  const json = deserializeDatum<PlutusJson>(utxo.output.plutusData!);
+  const guardian = json.fields?.[0]?.fields?.[0]?.fields?.[0]?.bytes;
+  if (typeof guardian !== "string") throw new Error("Settings value has no guardian");
+  return guardian;
 }

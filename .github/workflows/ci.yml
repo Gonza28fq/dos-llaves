@@ -1,0 +1,38 @@
+name: CI
+
+# Runs the full `just build` + `just test` on Linux, including the Yaci DevKit
+# devnet end-to-end tests (Yaci DevKit does not run on Windows).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: extractions/setup-just@v2
+
+      - uses: aiken-lang/setup-aiken@v1
+        with:
+          version: v1.1.24
+
+      - name: Install Yaci DevKit
+        run: npm install -g @bloxbean/yaci-devkit@0.12
+
+      - name: Build
+        run: just build
+
+      - name: Test (unit + devnet end-to-end)
+        # Turn every "no devnet, skipping" into a hard failure: a green run
+        # proves the devnet came up and the end-to-end tests actually ran.
+        env:
+          CARDANO_INIT_REQUIRE_DEVNET: "1"
+        run: just test

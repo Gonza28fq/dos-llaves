@@ -1,5 +1,5 @@
-# Off-chain component (MeshJS + contracts-library, beta) — GiftCard gated by
-# the Settings protocol's pause flag
+# Off-chain component (MeshJS + contracts-library, beta) — the Dos Llaves vault,
+# whose guardian is named (and can be paused) by a contracts-library Settings
 # Part of dos-llaves
 #
 # @meshsdk/core is pinned exactly in package.json, within the Mesh 2 peer
@@ -30,31 +30,38 @@ test: _install
 dev: _install
     npm run start
 
-# Launch the Settings instance (pause_protocol = false), owned by your wallet's
-# key, and save it to settings.json. Gift cards are bound to it. <delay> is the
-# minimum ms between proposing a change and applying it.
-settings-init delay="0": _install
-    npx tsx src/cli.ts settings-init {{delay}}
+# This wallet's address and payment key hash.
+whoami: _install
+    npx tsx src/cli.ts whoami
 
-# Pause the protocol: propose pause_protocol = true, then apply it.
+# Launch the Settings instance naming <guardian> (a payment key hash), owned
+# by your wallet's key (protocol admin), and save it to settings.json. <delay>
+# is the minimum ms between proposing a change and applying it.
+settings-init guardian delay="0": _install
+    npx tsx src/cli.ts settings-init {{guardian}} {{delay}}
+
+# Pause the guardian path (owners can still escape).
 pause: _install
     npx tsx src/cli.ts pause
 
-# Unpause the protocol: propose pause_protocol = false, then apply it.
 unpause: _install
     npx tsx src/cli.ts unpause
 
-# Create a gift card: mint a token and lock <lovelace> at the script address.
-# Submits to the local devnet if one is running (INDEXER_URL in ../.env), else
-# to Demeter (needs DEMETER_API_KEY). Needs MNEMONIC either way — see
-# .env.example.
-create token lovelace: _install
-    npx tsx src/cli.ts create {{token}} {{lovelace}}
+# Rotate the guardian to <pkh>.
+set-guardian pkh: _install
+    npx tsx src/cli.ts set-guardian {{pkh}}
 
-# Redeem the gift card produced by the create transaction <txhash>. Fails while
-# the protocol is paused.
-redeem txhash: _install
-    npx tsx src/cli.ts redeem {{txhash}}
+# Lock <ada> in a vault you own; opens in <unlock> minutes, escape <escape> minutes later.
+deposit ada unlock escape: _install
+    npx tsx src/cli.ts deposit {{ada}} {{unlock}} {{escape}}
+
+# List your vaults.
+vaults: _install
+    npx tsx src/cli.ts vaults
+
+# Withdraw a vault alone (no guardian) after its escape time.
+escape ref: _install
+    npx tsx src/cli.ts escape {{ref}}
 
 clean:
     @rm -rf node_modules dist
