@@ -38,19 +38,37 @@ test-guardian: build-off-chain
     @echo '{{BOLD + CYAN}}▶ guardian · testing · TypeScript{{NORMAL}}'
     @just -f guardian/Justfile test
 
+# --- Frontend (React + Vite, preprod) ---
+build-frontend: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
+    @just -f frontend/Justfile build
+
+test-frontend: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · testing · Vite{{NORMAL}}'
+    @just -f frontend/Justfile test
+
+# Run the dApp against preprod on http://localhost:5173. It talks to the
+# guardian service, so start that in another terminal: just guardian
+frontend: build-off-chain
+    @just -f frontend/Justfile dev
+
+# Run the guardian service (needs guardian/.env.local, see guardian/.env.example).
+guardian: build-off-chain
+    @just -f guardian/Justfile dev
+
 # --- Devnet (Yaci DevKit) ---
 test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
 # --- Aggregate tasks ---
-build: build-on-chain build-off-chain build-guardian
+build: build-on-chain build-off-chain build-guardian build-frontend
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
 
 # Build the blueprint first (consumers read ../blueprint/plutus.json), then run
 # each component's tests in role order. A fullstack `protocol` component is the
 # blueprint producer, so it builds and tests first.
-test: build-on-chain test-on-chain test-off-chain test-guardian test-integration
+test: build-on-chain test-on-chain test-off-chain test-guardian test-frontend test-integration
     @echo '{{BOLD + BLACK + BG_GREEN}}  ✓  All tests passed  {{NORMAL}}'
 
 clean:
@@ -58,5 +76,6 @@ clean:
     just -f off-chain/Justfile clean
     just -f devnet/Justfile clean
     just -f guardian/Justfile clean
+    just -f frontend/Justfile clean
     rm -f blueprint/plutus.json
     @echo '{{BOLD + GREEN}}✓ Clean complete{{NORMAL}}'

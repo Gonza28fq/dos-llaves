@@ -1,0 +1,23 @@
+# Frontend component — React + Vite dApp for the Dos Llaves vault (preprod).
+# Connects any CIP-30 wallet, talks to the guardian service through the dev
+# server proxy, and shows every review's audit trail.
+# Part of dos-llaves
+#
+# Uses the off-chain library (`dos-llaves-off-chain`), so the off-chain build
+# must have run first (the root `just build` / `just frontend` do that).
+
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+build: _install
+    @npm run --silent build
+
+test: _install
+    @npm run --silent test
+
+# Dev server on http://localhost:5173 (start the guardian too: just -f guardian/Justfile dev).
+dev: _install
+    npm run dev
+
+clean:
+    @rm -rf node_modules dist

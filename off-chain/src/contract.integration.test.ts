@@ -50,6 +50,19 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60):
   throw new Error("timed out waiting for the devnet");
 }
 
+/** The devnet faucet can refuse while the chain is still warming up: retry. */
+async function topup(provider: YaciProvider, address: string, ada: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await provider.addressTopup(address, ada);
+      return;
+    } catch (err) {
+      if (attempt >= 15) throw err;
+      await wait(3000);
+    }
+  }
+}
+
 async function newWallet(provider: YaciProvider): Promise<MeshWallet> {
   const brewed = MeshWallet.brew();
   const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
@@ -82,8 +95,8 @@ async function submit(provider: YaciProvider, built: BuiltTx): Promise<string> {
     const guardianPkh = paymentKeyHash(await guardian.getChangeAddress());
     const destAddr = await destination.getChangeAddress();
 
-    await provider.addressTopup(ownerAddr, "10"); // collateral
-    await provider.addressTopup(ownerAddr, "10000");
+    await topup(provider, ownerAddr, "10"); // collateral
+    await topup(provider, ownerAddr, "10000");
     await poll(() => provider.fetchAddressUTxOs(ownerAddr), (u) => u.length >= 2);
 
     const network = await resolveNetwork(
