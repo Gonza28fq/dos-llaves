@@ -11,6 +11,22 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    services:
+      # The guardian's audit trail runs its Postgres tests against this.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: guardian
+          POSTGRES_DB: guardian
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:guardian@localhost:5432/guardian
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +42,9 @@ jobs:
 
       - name: Install Yaci DevKit
         run: npm install -g @bloxbean/yaci-devkit@0.12
+
+      - name: Apply the audit-trail schema
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f guardian/db/schema.sql
 
       - name: Build
         run: just build

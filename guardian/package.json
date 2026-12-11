@@ -1,0 +1,30 @@
+{
+  "name": "dos-llaves-guardian",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Guardian service for the Dos Llaves vault: reviews each withdrawal, co-signs it, and keeps an auditable trace",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
+    "@meshsdk/core": "2.0.1",
+    "dos-llaves-off-chain": "file:../off-chain",
+    "dotenv": "^16.4.0",
+    "pg": "^8.13.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^2.0.0"
+  }
+}

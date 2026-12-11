@@ -1,0 +1,28 @@
+# Guardian component — reviews withdrawals from the Dos Llaves vault, co-signs
+# the ones that pass, and keeps an append-only, hash-chained audit trail
+# (in memory, or in Postgres when DATABASE_URL is set).
+# Part of dos-llaves
+#
+# It uses the off-chain component as a library (`dos-llaves-off-chain`), so the
+# off-chain `build` must have run first (the root `just build` does that).
+
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+build: _install
+    @npm run --silent typecheck
+
+test: _install
+    @npm run --silent test
+
+# Run the guardian HTTP service (needs GUARDIAN_MNEMONIC, see .env.example).
+dev: _install
+    npm start
+
+# Start a local Postgres with the audit-trail schema applied (Docker).
+db:
+    docker run -d --name dos-llaves-db -p 5432:5432 -e POSTGRES_PASSWORD=guardian -e POSTGRES_DB=guardian -v "$(pwd)/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro" postgres:16-alpine
+    @echo "DATABASE_URL=postgres://postgres:guardian@localhost:5432/guardian"
+
+clean:
+    @rm -rf node_modules

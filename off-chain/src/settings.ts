@@ -49,6 +49,9 @@ import { findSettingsUtxo, type SettingsRef, type VaultProvider } from "./contra
  */
 export const PROPOSE_TTL_MS = 180_000;
 
+/** Lovelace locked with the settings NFT; enough for a current + pending value. */
+export const SETTINGS_MIN_LOVELACE = 3_000_000n;
+
 /**
  * The chain's "now": the latest block's time (POSIX ms). Validity ranges built
  * from it never start ahead of the slot the node checks them against, as the
@@ -248,6 +251,10 @@ export async function launchSettings(
     },
     applyAuth: { kind: "key", hash: authKeyHash },
     networkId: networkConfig(input.network).networkId === 1 ? 1 : 0,
+    // propose/apply keep the output's value as is, and our value (a key hash +
+    // a flag) is larger than the library's default record: with a pending
+    // proposal the datum holds two of them, so reserve room for that up front.
+    minUtxoLovelace: SETTINGS_MIN_LOVELACE,
   });
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, deployment };
