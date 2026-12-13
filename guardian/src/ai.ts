@@ -1,4 +1,5 @@
-import type { Risk } from "./store.js";
+import type { Toolbox } from "./agent-tools.js";
+import type { AiStepKind, Risk } from "./store.js";
 
 // A second opinion on the owner's stated reason for a withdrawal, AFTER every
 // deterministic check has passed. It can only turn a "yes" into a "no": it is
@@ -24,11 +25,36 @@ export type AiVerdict = {
   signals: string[];
   model?: string;
   usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
+  /** Which system prompt it ran with (version tag and sha256 of the exact text). */
+  promptVersion?: string;
+  promptSha256?: string;
+  turns?: number;
+  toolCalls?: number;
+};
+
+/** What the guardian lends the reviewer for one review. */
+export type ReviewHooks = {
+  /** Read-only tools scoped to this review (see ./agent-tools.ts). */
+  tools?: Toolbox;
+  /** Called for every step of the run, in order; the guardian records each one. */
+  onStep?: (kind: AiStepKind, name: string | undefined, data: Record<string, unknown>) => Promise<void>;
 };
 
 export interface Reviewer {
   readonly name: string;
-  review(input: AiInput): Promise<AiVerdict>;
+  review(input: AiInput, hooks?: ReviewHooks): Promise<AiVerdict>;
+}
+
+/** The facts the reviewer is given, exactly as recorded and sent. */
+export function aiPayload(input: AiInput) {
+  return {
+    reason: input.reason,
+    ownerNote: input.ownerNote,
+    lovelace: input.lovelace.toString(),
+    destination: input.destination,
+    allowlisted: input.allowlisted,
+    history: input.history,
+  };
 }
 
 // Patterns typical of social engineering: someone else is pushing the owner to
@@ -46,7 +72,8 @@ const RED_FLAGS: [RegExp, string][] = [
 export class SimulatedReviewer implements Reviewer {
   readonly name = "simulated";
 
-  async review(input: AiInput): Promise<AiVerdict> {
+  async review(input: AiInput, hooks?: ReviewHooks): Promise<AiVerdict> {
+    await hooks?.onStep?.("context", undefined, { reviewer: this.name, rules: RED_FLAGS.length, input: aiPayload(input) });
     const signals = RED_FLAGS.filter(([re]) => re.test(input.reason)).map(([, s]) => s);
     if (signals.length > 0) {
       return {
@@ -77,12 +104,13 @@ export class SimulatedReviewer implements Reviewer {
 export async function reviewFailClosed(
   reviewer: Reviewer,
   input: AiInput,
-  timeoutMs = 60_000,
+  hooks?: ReviewHooks,
+  timeoutMs = 120_000,
 ): Promise<AiVerdict & { error?: string }> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      reviewer.review(input),
+      reviewer.review(input, hooks),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error("reviewer timed out")), timeoutMs);
       }),

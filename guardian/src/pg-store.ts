@@ -2,13 +2,17 @@ import pg from "pg";
 
 import {
   type AiCall,
+  type AiStep,
   type ChainCall,
+  DEFAULT_POLICY,
   eventHash,
   GENESIS_HASH,
+  type Notification,
   type Owner,
   type Review,
   type Store,
   type TraceEvent,
+  UNSIGNED,
 } from "./store.js";
 
 // Postgres implementation of the audit trail (schema: ../db/schema.sql). Every
@@ -60,15 +64,16 @@ export class PgStore implements Store {
   async getOwner(pkh: string): Promise<Owner | undefined> {
     const { rows } = await this.pool.query("SELECT * FROM owners WHERE pkh = $1", [pkh]);
     const r = rows[0];
-    return r && { pkh: r.pkh, policy: r.policy, policySignedAt: r.policy_signed_at };
+    return r && { pkh: r.pkh, policy: r.policy, policySignedAt: r.policy_signed_at, frozenAt: r.frozen_at };
   }
 
   async saveOwner(o: Owner) {
     await this.pool.query(
-      `INSERT INTO owners (pkh, policy, policy_signed_at) VALUES ($1, $2, $3)
+      `INSERT INTO owners (pkh, policy, policy_signed_at, frozen_at) VALUES ($1, $2, $3, $4)
        ON CONFLICT (pkh) DO UPDATE
-         SET policy = EXCLUDED.policy, policy_signed_at = EXCLUDED.policy_signed_at, updated_at = now()`,
-      [o.pkh, JSON.stringify(o.policy), o.policySignedAt],
+         SET policy = EXCLUDED.policy, policy_signed_at = EXCLUDED.policy_signed_at,
+             frozen_at = EXCLUDED.frozen_at, updated_at = now()`,
+      [o.pkh, JSON.stringify(o.policy), o.policySignedAt, o.frozenAt ?? null],
     );
   }
 
@@ -193,11 +198,13 @@ export class PgStore implements Store {
   async addAiCall(c: AiCall) {
     await this.pool.query(
       `INSERT INTO ai_calls (review_id, reviewer, model, approve, risk, rationale, signals,
-         input_tokens, output_tokens, cache_read_tokens, duration_ms, at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+         input_tokens, output_tokens, cache_read_tokens, prompt_version, prompt_sha256,
+         turns, tool_calls, duration_ms, at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [c.reviewId, c.reviewer, c.model ?? null, c.approve, c.risk, c.rationale,
        JSON.stringify(c.signals), c.inputTokens ?? null, c.outputTokens ?? null,
-       c.cacheReadTokens ?? null, c.durationMs, c.at],
+       c.cacheReadTokens ?? null, c.promptVersion ?? null, c.promptSha256 ?? null,
+       c.turns ?? null, c.toolCalls ?? null, c.durationMs, c.at],
     );
   }
 
@@ -217,8 +224,95 @@ export class PgStore implements Store {
       inputTokens: r.input_tokens ?? undefined,
       outputTokens: r.output_tokens ?? undefined,
       cacheReadTokens: r.cache_read_tokens ?? undefined,
+      promptVersion: r.prompt_version ?? undefined,
+      promptSha256: r.prompt_sha256 ?? undefined,
+      turns: r.turns ?? undefined,
+      toolCalls: r.tool_calls ?? undefined,
       durationMs: r.duration_ms,
       at: r.at,
     }));
+  }
+
+  async addAiStep(s: Omit<AiStep, "seq">): Promise<AiStep> {
+    // seq is computed in the INSERT; the advisory lock keeps concurrent steps of
+    // one review from taking the same number.
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1 || ':ai'))", [s.reviewId]);
+      const { rows } = await client.query(
+        `INSERT INTO ai_steps (review_id, seq, kind, name, data, at)
+         VALUES ($1, (SELECT COALESCE(MAX(seq) + 1, 0) FROM ai_steps WHERE review_id = $1), $2, $3, $4, $5)
+         RETURNING seq`,
+        [s.reviewId, s.kind, s.name ?? null, JSON.stringify(s.data), s.at],
+      );
+      await client.query("COMMIT");
+      return { ...s, seq: rows[0].seq };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async aiSteps(reviewId: string): Promise<AiStep[]> {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM ai_steps WHERE review_id = $1 ORDER BY seq",
+      [reviewId],
+    );
+    return rows.map((r: Row) => ({
+      reviewId: r.review_id,
+      seq: r.seq,
+      kind: r.kind,
+      name: r.name ?? undefined,
+      data: r.data,
+      at: r.at,
+    }));
+  }
+
+  async setFrozen(pkh: string, at: Date | null) {
+    await this.pool.query(
+      `INSERT INTO owners (pkh, policy, policy_signed_at, frozen_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (pkh) DO UPDATE SET frozen_at = EXCLUDED.frozen_at, updated_at = now()`,
+      [pkh, JSON.stringify(DEFAULT_POLICY), UNSIGNED, at],
+    );
+  }
+
+  async linkTelegram(ownerPkh: string, chatId: number) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM telegram_links WHERE chat_id = $1 OR owner_pkh = $2", [chatId, ownerPkh]);
+      await client.query("INSERT INTO telegram_links (owner_pkh, chat_id) VALUES ($1, $2)", [ownerPkh, chatId]);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async unlinkTelegram(chatId: number) {
+    await this.pool.query("DELETE FROM telegram_links WHERE chat_id = $1", [chatId]);
+  }
+
+  async telegramChat(ownerPkh: string) {
+    const { rows } = await this.pool.query("SELECT chat_id FROM telegram_links WHERE owner_pkh = $1", [ownerPkh]);
+    return rows[0] ? Number(rows[0].chat_id) : undefined;
+  }
+
+  async ownerByChat(chatId: number) {
+    const { rows } = await this.pool.query("SELECT owner_pkh FROM telegram_links WHERE chat_id = $1", [chatId]);
+    return rows[0]?.owner_pkh as string | undefined;
+  }
+
+  async addNotification(n: Notification) {
+    await this.pool.query(
+      `INSERT INTO notifications (owner_pkh, channel, kind, review_id, ok, error, at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [n.ownerPkh, n.channel, n.kind, n.reviewId ?? null, n.ok, n.error ?? null, n.at],
+    );
   }
 }

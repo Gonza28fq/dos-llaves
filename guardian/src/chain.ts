@@ -33,6 +33,9 @@ export type GuardianConfig = {
   ai: "off" | "simulated" | "claude";
   port: number;
   allowedOrigin: string;
+  /** Optional: enables the Telegram channel (alerts + /freeze). */
+  telegramToken?: string;
+  telegramBot?: string;
 };
 
 export function loadConfig(): GuardianConfig {
@@ -75,6 +78,8 @@ export function loadConfig(): GuardianConfig {
     ai,
     port: Number(env("PORT") || "8787"),
     allowedOrigin: env("ALLOWED_ORIGIN") || "http://localhost:5173",
+    telegramToken: env("TELEGRAM_BOT_TOKEN") || undefined,
+    telegramBot: env("TELEGRAM_BOT_USERNAME").replace(/^@/, "") || undefined,
   };
 }
 
@@ -180,6 +185,16 @@ export class GuardianChain {
   async decode(reviewId: string, txCbor: string): Promise<TxView> {
     const built = await this.builder(reviewId).fromCbor(txCbor);
     return toView(built, txCbor);
+  }
+
+  /** How many UTxOs an address holds and how much ADA (for the agent's tools). */
+  async addressActivity(reviewId: string, address: string): Promise<{ utxos: number; lovelace: bigint }> {
+    const utxos = await this.traced(reviewId).fetchAddressUTxOs(address);
+    let lovelace = 0n;
+    for (const u of utxos) {
+      for (const a of u.output.amount) if (a.unit === "lovelace") lovelace += BigInt(a.quantity);
+    }
+    return { utxos: utxos.length, lovelace };
   }
 
   async signAndSubmit(reviewId: string, txCbor: string): Promise<string> {

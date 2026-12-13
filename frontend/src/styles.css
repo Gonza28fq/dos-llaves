@@ -133,3 +133,15 @@ footer { margin-top: 36px; font-size: 0.75rem; text-align: center; }
   .trace li { grid-template-columns: 24px 1fr; }
   .trace .detail, .trace .hash { grid-column: 2; }
 }
+
+/* Agent run */
+.agent-run { list-style: none; padding: 0; margin: 10px 0; display: grid; gap: 6px; font-size: 0.82rem; }
+.agent-run li { border-left: 3px solid var(--teal); background: #0d1017; border-radius: 0 8px 8px 0; padding: 8px 10px; }
+.agent-run li.agent-context { border-left-color: var(--gold); }
+.agent-run li.agent-turn { border-left-color: var(--line); }
+.agent-run li.fail { border-left-color: var(--bad); }
+pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 0.76rem; color: var(--muted); max-height: 260px; overflow: auto; }
+details summary { cursor: pointer; color: var(--teal); margin-top: 8px; }
+.hash-line { font-family: ui-monospace, monospace; font-size: 0.72rem; overflow-wrap: anywhere; }
+.howto { padding-left: 18px; color: var(--muted); }
+.howto li { margin-bottom: 8px; }

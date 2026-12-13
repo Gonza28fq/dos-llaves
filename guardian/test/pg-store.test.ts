@@ -52,4 +52,30 @@ const url = (process.env.DATABASE_URL ?? "").trim();
     expect(events.map((e) => e.seq)).toEqual([...Array(10).keys()]);
     expect(verifyChain(events)).toBe(-1);
   });
+
+  it("records the agent's steps append-only, in order", async () => {
+    const id = randomUUID();
+    await store.createReview({ id, status: "received", createdAt: new Date() });
+    await Promise.all(
+      (["context", "turn", "tool_call", "tool_result"] as const).map((kind) =>
+        store.addAiStep({ reviewId: id, kind, name: kind.startsWith("tool") ? "owner_history" : undefined, data: { kind }, at: new Date() }),
+      ),
+    );
+    const steps = await store.aiSteps(id);
+    expect(steps.map((s) => s.seq)).toEqual([0, 1, 2, 3]);
+    await expect(raw.query("DELETE FROM ai_steps WHERE review_id = $1", [id])).rejects.toThrow(/append-only/);
+  });
+
+  it("freezes an owner, links one chat per owner, logs notifications", async () => {
+    const pkh = randomUUID().replace(/-/g, "").padEnd(56, "0").slice(0, 56);
+    await store.setFrozen(pkh, new Date());
+    expect((await store.getOwner(pkh))?.frozenAt).toBeInstanceOf(Date);
+    const chat = Math.floor(Math.random() * 1e9);
+    await store.linkTelegram(pkh, chat);
+    await store.linkTelegram(pkh, chat + 1); // relinking moves the owner to the new chat
+    expect(await store.telegramChat(pkh)).toBe(chat + 1);
+    expect(await store.ownerByChat(chat)).toBeUndefined();
+    await store.addNotification({ ownerPkh: pkh, channel: "telegram", kind: "freeze", ok: true, at: new Date() });
+    await expect(raw.query("UPDATE notifications SET ok = false WHERE owner_pkh = $1", [pkh])).rejects.toThrow(/append-only/);
+  });
 });

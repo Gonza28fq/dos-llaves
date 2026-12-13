@@ -5,9 +5,10 @@ import { z } from "zod";
 import { type Reviewer, SimulatedReviewer } from "./ai.js";
 import { GuardianChain, loadConfig } from "./chain.js";
 import { PgStore } from "./pg-store.js";
-import { PolicyRequestSchema, setPolicy } from "./policy.js";
+import { PolicyRequestSchema, setPolicy, verifySignedMessage } from "./policy.js";
 import { reviewWithdrawal } from "./review.js";
 import { DEFAULT_POLICY, MemoryStore, type Store, verifyChain } from "./store.js";
+import { botApi, LinkMessageSchema, TelegramBot } from "./telegram.js";
 
 // The guardian's HTTP API. Small on purpose:
 //
@@ -15,8 +16,11 @@ import { DEFAULT_POLICY, MemoryStore, type Store, verifyChain } from "./store.js
 //   POST /reviews            { tx, reason } → review, co-sign and submit
 //   GET  /reviews?owner=pkh  an owner's reviews
 //   GET  /reviews/:id        one review with its full trace (hash chain verified)
-//   GET  /owners/:pkh        an owner's policy (default if none)
-//   POST /owners/policy      set a policy with a CIP-8 signature
+//   GET  /owners/:pkh        an owner's policy (default if none), freeze and Telegram state
+//   POST /owners/policy      set a policy with a CIP-8 signature (also lifts a freeze)
+//   GET  /agent              the AI reviewer: model, prompt (text + sha256), tools
+//   GET  /telegram           whether the Telegram channel is on, and the bot's name
+//   POST /telegram/link      bind a Telegram chat: CIP-8 signature over its one-time code
 //
 // Hardening: localhost by default, CORS for one origin, 64 KB bodies, zod on
 // every input, a per-IP rate limit, no secrets in responses or logs.
@@ -70,8 +74,13 @@ function rateLimiter(perMinute: number) {
 
 export function createApp(deps: {
   store: Store;
-  chain: Pick<GuardianChain, "context" | "decode" | "signAndSubmit" | "readSettings" | "settingsRef" | "vaultAddress" | "guardianPkh">;
+  chain: Pick<GuardianChain, "context" | "decode" | "signAndSubmit" | "readSettings" | "settingsRef" | "vaultAddress" | "guardianPkh"> &
+    Partial<Pick<GuardianChain, "addressActivity">>;
   reviewer: Reviewer | null;
+  /** What GET /agent publishes about the reviewer. */
+  agent?: unknown;
+  telegram?: TelegramBot;
+  telegramBot?: string;
   network: string;
   allowedOrigin: string;
 }) {
@@ -102,8 +111,30 @@ export function createApp(deps: {
         context: (id) => chain.context(id),
         decode: (id, tx) => chain.decode(id, tx),
         signAndSubmit: (id, tx) => chain.signAndSubmit(id, tx),
+        addressActivity: chain.addressActivity ? (id, a) => chain.addressActivity!(id, a) : undefined,
       });
+      const review = await store.getReview(outcome.reviewId);
+      if (review && deps.telegram) await deps.telegram.notifyReview(review, outcome);
       return [outcome.approved ? 200 : 422, outcome];
+    }
+
+    if (req.method === "GET" && path === "/agent") {
+      return [200, deps.agent ?? { reviewer: deps.reviewer?.name ?? "off" }];
+    }
+
+    if (req.method === "GET" && path === "/telegram") {
+      return [200, { enabled: Boolean(deps.telegram), bot: deps.telegramBot ?? null }];
+    }
+
+    if (req.method === "POST" && path === "/telegram/link") {
+      if (!deps.telegram) throw new HttpError(404, "Telegram is not enabled");
+      const parsed = PolicyRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) throw new HttpError(400, "Expected { payload, signature, address }");
+      const verified = await verifySignedMessage(parsed.data, LinkMessageSchema, new Date());
+      if (!verified.ok) throw new HttpError(403, verified.error);
+      const linked = await deps.telegram.completeLink(verified.message.owner, verified.message.code);
+      if (!linked) throw new HttpError(403, "Unknown or expired code: ask the bot for a new one with /link");
+      return [200, { linked: true }];
     }
 
     if (req.method === "GET" && path === "/reviews") {
@@ -126,13 +157,22 @@ export function createApp(deps: {
         integrity: broken === -1 ? { ok: true } : { ok: false, firstBadEvent: broken },
         chainCalls: await store.chainCalls(id),
         aiCalls: await store.aiCalls(id),
+        aiSteps: await store.aiSteps(id),
       }];
     }
 
     const ownerMatch = /^\/owners\/([0-9a-f]{56})$/.exec(path);
     if (req.method === "GET" && ownerMatch) {
-      const owner = await store.getOwner(ownerMatch[1]!);
-      return [200, owner ?? { pkh: ownerMatch[1], policy: DEFAULT_POLICY, policySignedAt: null }];
+      const pkh = ownerMatch[1]!;
+      const owner = await store.getOwner(pkh);
+      const telegramLinked = (await store.telegramChat(pkh)) !== undefined;
+      return [200, {
+        pkh,
+        policy: owner?.policy ?? DEFAULT_POLICY,
+        policySignedAt: owner && owner.policySignedAt.getTime() > 0 ? owner.policySignedAt : null,
+        frozenAt: owner?.frozenAt ?? null,
+        telegramLinked,
+      }];
     }
 
     if (req.method === "POST" && path === "/owners/policy") {
@@ -140,6 +180,7 @@ export function createApp(deps: {
       if (!parsed.success) throw new HttpError(400, "Expected { payload, signature, address }");
       const result = await setPolicy(parsed.data, store);
       if (!result.ok) throw new HttpError(403, result.error);
+      await deps.telegram?.notifyPolicy(result.owner.pkh);
       return [200, result.owner];
     }
 
@@ -185,16 +226,32 @@ async function main() {
   const store: Store = config.databaseUrl ? PgStore.connect(config.databaseUrl) : new MemoryStore();
   const chain = await GuardianChain.start(config, store);
   let reviewer: Reviewer | null = null;
+  let agent: unknown = { reviewer: config.ai };
   if (config.ai === "simulated") reviewer = new SimulatedReviewer();
   if (config.ai === "claude") {
-    const { ClaudeReviewer } = await import("./claude.js");
+    const { ClaudeReviewer, agentCard } = await import("./claude.js");
     reviewer = new ClaudeReviewer();
+    agent = { reviewer: "claude", ...agentCard() };
   }
-  const app = createApp({ store, chain, reviewer, network: config.network, allowedOrigin: config.allowedOrigin });
+  let telegram: TelegramBot | undefined;
+  if (config.telegramToken) {
+    telegram = new TelegramBot(botApi(config.telegramToken), store, async () => (await chain.readSettings()).paused);
+    void telegram.start();
+  }
+  const app = createApp({
+    store,
+    chain,
+    reviewer,
+    agent,
+    telegram,
+    telegramBot: config.telegramBot,
+    network: config.network,
+    allowedOrigin: config.allowedOrigin,
+  });
   createServer(app).listen(config.port, "127.0.0.1", () => {
     console.log(`Guardian ${chain.guardianPkh} on http://127.0.0.1:${config.port}`);
     console.log(`  network ${config.network} · vault ${chain.vaultAddress}`);
-    console.log(`  trail: ${config.databaseUrl ? "postgres" : "memory"} · reviewer: ${reviewer?.name ?? "off"}`);
+    console.log(`  trail: ${config.databaseUrl ? "postgres" : "memory"} · reviewer: ${reviewer?.name ?? "off"} · telegram: ${telegram ? "on" : "off"}`);
   });
 }
 

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { makeToolbox } from "./agent-tools.js";
 import { type AiInput, reviewFailClosed, type Reviewer } from "./ai.js";
 import { type CheckResult, type Context, policyChecks, structuralChecks, type TxView } from "./checks.js";
 import { DEFAULT_POLICY, type Outcome, type Store } from "./store.js";
@@ -39,6 +40,8 @@ export type ReviewDeps = {
   decode: (reviewId: string, txCbor: string) => Promise<TxView>;
   /** Add the guardian's signature and submit; returns the tx hash. */
   signAndSubmit: (reviewId: string, txCbor: string) => Promise<string>;
+  /** On-chain footprint of an address, for the agent's destination_profile tool. */
+  addressActivity?: (reviewId: string, address: string) => Promise<{ utxos: number; lovelace: bigint }>;
   now?: () => Date;
 };
 
@@ -105,7 +108,13 @@ export async function reviewWithdrawal(
   // 3. The owner's policy.
   const owner = await store.getOwner(w.owner);
   const policy = owner?.policy ?? DEFAULT_POLICY;
-  await log("policy", "info", { source: owner ? "owner" : "default" });
+  await log("policy", "info", { source: owner && owner.policySignedAt.getTime() > 0 ? "owner" : "default" });
+  // Frozen from the owner's Telegram (/freeze): nothing leaves until they
+  // re-sign their policy with their wallet.
+  await log("not_frozen", owner?.frozenAt ? "fail" : "pass", owner?.frozenAt ? { frozenAt: owner.frozenAt.toISOString() } : {});
+  if (owner?.frozenAt) {
+    return refuse("not_frozen", "Refused: the owner froze withdrawals from Telegram.", "policy", "high");
+  }
   const spent = await store.approvedSince(w.owner, new Date(now().getTime() - 86_400_000));
   const policyFailed = await record(policyChecks(w, policy, spent));
   if (policyFailed) {
@@ -126,8 +135,26 @@ export async function reviewWithdrawal(
       allowlisted: w.destination === null || policy.allowlist.includes(w.destination),
       history,
     };
+    // The agent's run is recorded step by step: in ai_steps (queryable) and in
+    // the hash-chained trace (tamper-evident), as ai_context, ai_turn,
+    // ai_tool_call and ai_tool_result events.
+    const tools = deps.addressActivity
+      ? makeToolbox({
+          store,
+          reviewId,
+          withdrawal: w,
+          policy,
+          spentLast24h: spent,
+          addressActivity: (address) => deps.addressActivity!(reviewId, address),
+        })
+      : undefined;
+    const onStep = async (kind: "context" | "turn" | "tool_call" | "tool_result", name: string | undefined, data: Record<string, unknown>) => {
+      await store.addAiStep({ reviewId, kind, name, data, at: now() });
+      const failed = kind === "tool_result" && data.ok === false;
+      await log(`ai_${kind}`, failed ? "fail" : "info", name ? { name, ...data } : data);
+    };
     t = Date.now();
-    const verdict = await reviewFailClosed(deps.reviewer, input);
+    const verdict = await reviewFailClosed(deps.reviewer, input, { tools, onStep });
     const durationMs = Date.now() - t;
     await store.addAiCall({
       reviewId,
@@ -140,6 +167,10 @@ export async function reviewWithdrawal(
       inputTokens: verdict.usage?.inputTokens,
       outputTokens: verdict.usage?.outputTokens,
       cacheReadTokens: verdict.usage?.cacheReadTokens,
+      promptVersion: verdict.promptVersion,
+      promptSha256: verdict.promptSha256,
+      turns: verdict.turns,
+      toolCalls: verdict.toolCalls,
       durationMs,
       at: now(),
     });

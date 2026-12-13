@@ -1,8 +1,82 @@
 import { useEffect, useState } from "react";
 
 import { ada, EXPLORER, type Session } from "../chain.js";
-import { guardian, type Review, type ReviewDetail } from "../guardian.js";
-import { useI18n } from "../i18n.js";
+import { type AgentCard, type AiStep, guardian, type Review, type ReviewDetail } from "../guardian.js";
+import { type Key, useI18n } from "../i18n.js";
+
+const STEP_LABEL: Record<AiStep["kind"], Key> = {
+  context: "agentContext",
+  turn: "agentTurn",
+  tool_call: "agentToolCall",
+  tool_result: "agentToolResult",
+};
+
+/** One step of the agent's run: a header line and, when useful, its JSON. */
+function AgentStep({ step }: { step: AiStep }) {
+  const { t } = useI18n();
+  const d = step.data as Record<string, any>;
+  let summary = "";
+  let body: unknown = null;
+  if (step.kind === "context") {
+    summary = [d.model ?? d.reviewer, d.effort && `effort ${d.effort}`, d.promptVersion, d.promptSha256 && `sha256 ${String(d.promptSha256).slice(0, 12)}…`, d.tools && `tools: ${(d.tools as string[]).join(", ") || "—"}`]
+      .filter(Boolean)
+      .join(" · ");
+    body = d.input;
+  } else if (step.kind === "turn") {
+    summary = `#${d.turn} · ${d.stopReason} · ${d.inputTokens}→${d.outputTokens} tok${d.cacheReadTokens ? ` (cache ${d.cacheReadTokens})` : ""}`;
+  } else if (step.kind === "tool_call") {
+    summary = step.name ?? "";
+    body = d.input && Object.keys(d.input).length ? d.input : null;
+  } else {
+    summary = `${step.name} ${d.ok === false ? "✕" : "✓"}`;
+    body = d.ok === false ? d.error : d.output;
+  }
+  return (
+    <li className={`agent-${step.kind}${d.ok === false ? " fail" : ""}`}>
+      <div>
+        <strong>{t(STEP_LABEL[step.kind])}</strong> <span className="muted">{summary}</span>
+      </div>
+      {body !== null && body !== undefined && <pre>{JSON.stringify(body, null, 2)}</pre>}
+    </li>
+  );
+}
+
+function AgentCardView() {
+  const { t } = useI18n();
+  const [card, setCard] = useState<AgentCard | null>(null);
+  useEffect(() => {
+    guardian.agent().then(setCard).catch(() => setCard(null));
+  }, []);
+  if (!card) return null;
+  return (
+    <section className="card">
+      <h2>🤖 {t("agentCard")}</h2>
+      <p className="muted">{t("agentCardIntro")}</p>
+      <p>
+        <code>{card.model ?? card.reviewer}</code>
+        {card.effort && <> · effort <code>{card.effort}</code></>}
+        {card.promptVersion && <> · <code>{card.promptVersion}</code></>}
+        {card.maxTurns && <> · max {card.maxTurns} turns</>}
+      </p>
+      {card.promptSha256 && <p className="muted hash-line">sha256 {card.promptSha256}</p>}
+      {card.tools && (
+        <ul className="calls">
+          {card.tools.map((tool) => (
+            <li key={tool.name}>
+              <code>{tool.name}</code> — {tool.description}
+            </li>
+          ))}
+        </ul>
+      )}
+      {card.system && (
+        <details>
+          <summary>{t("showPrompt")}</summary>
+          <pre>{card.system}</pre>
+        </details>
+      )}
+    </section>
+  );
+}
 
 export function Audit(props: { session: Session; openId: string | null; onOpen: (id: string | null) => void }) {
   const { t } = useI18n();
@@ -53,9 +127,21 @@ export function Audit(props: { session: Session; openId: string | null; onOpen: 
               <p key={i} className="muted">
                 {a.reviewer}
                 {a.model ? ` (${a.model})` : ""} · {a.approve ? "✓" : "✕"} · {a.risk} · {a.rationale}
-                {a.inputTokens !== undefined && ` · ${a.inputTokens}→${a.outputTokens} tok`} · {a.durationMs} ms
+                {a.inputTokens !== undefined && ` · ${a.inputTokens}→${a.outputTokens} tok`}
+                {a.turns !== undefined && ` · ${a.turns} turns, ${a.toolCalls} tools`}
+                {a.promptVersion && ` · ${a.promptVersion}`} · {a.durationMs} ms
               </p>
             ))}
+          </>
+        )}
+        {detail.aiSteps?.length > 0 && (
+          <>
+            <h3>{t("agentRun")}</h3>
+            <ol className="agent-run">
+              {detail.aiSteps.map((s) => (
+                <AgentStep key={s.seq} step={s} />
+              ))}
+            </ol>
           </>
         )}
         <h3>{t("chainCalls")}</h3>
@@ -72,6 +158,7 @@ export function Audit(props: { session: Session; openId: string | null; onOpen: 
   }
 
   return (
+    <div className="grid">
     <section className="card">
       <h2>{t("auditTitle")}</h2>
       <p className="muted">{t("auditIntro")}</p>
@@ -87,5 +174,7 @@ export function Audit(props: { session: Session; openId: string | null; onOpen: 
         ))}
       </ul>
     </section>
+    <AgentCardView />
+    </div>
   );
 }

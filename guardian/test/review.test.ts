@@ -35,7 +35,8 @@ describe("reviewWithdrawal", () => {
     expect(trace.map((e) => e.step)).toEqual([
       "received", "decode", "network", "single_vault_input", "vault_datum", "settings_reference",
       "not_paused", "owner_signed", "required_signers", "no_side_effects", "inputs", "outputs",
-      "fee", "policy", "daily_limit", "destination", "ai_review", "decision", "submit",
+      "fee", "policy", "not_frozen", "daily_limit", "destination", "ai_context", "ai_review", "decision",
+      "submit",
     ]);
     expect(verifyChain(trace)).toBe(-1);
     expect(await store.aiCalls(out.reviewId)).toHaveLength(1);

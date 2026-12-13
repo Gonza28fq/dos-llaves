@@ -45,7 +45,38 @@ export type ReviewDetail = {
   trace: TraceEvent[];
   integrity: { ok: true } | { ok: false; firstBadEvent: number };
   chainCalls: { method: string; args: unknown[]; ok: boolean; error?: string; durationMs: number; at: string }[];
-  aiCalls: { reviewer: string; model?: string; approve: boolean; risk: string; rationale: string; signals: string[]; inputTokens?: number; outputTokens?: number; durationMs: number }[];
+  aiCalls: {
+    reviewer: string; model?: string; approve: boolean; risk: string; rationale: string; signals: string[];
+    inputTokens?: number; outputTokens?: number; promptVersion?: string; promptSha256?: string;
+    turns?: number; toolCalls?: number; durationMs: number;
+  }[];
+  aiSteps: AiStep[];
+};
+
+export type AiStep = {
+  seq: number;
+  kind: "context" | "turn" | "tool_call" | "tool_result";
+  name?: string;
+  data: Record<string, unknown>;
+  at: string;
+};
+
+export type AgentCard = {
+  reviewer: string;
+  model?: string;
+  effort?: string;
+  promptVersion?: string;
+  promptSha256?: string;
+  maxTurns?: number;
+  system?: string;
+  tools?: { name: string; description: string }[];
+};
+
+export type OwnerState = {
+  policy: Policy;
+  policySignedAt: string | null;
+  frozenAt: string | null;
+  telegramLinked: boolean;
 };
 
 export type Policy = {
@@ -80,7 +111,11 @@ export const guardian = {
     call<ReviewOutcome>("/reviews", { method: "POST", body: JSON.stringify({ tx, reason }) }),
   reviews: (owner: string) => call<Review[]>(`/reviews?owner=${owner}`),
   review_: (id: string) => call<ReviewDetail>(`/reviews/${id}`),
-  owner: (pkh: string) => call<{ policy: Policy }>(`/owners/${pkh}`),
+  owner: (pkh: string) => call<OwnerState>(`/owners/${pkh}`),
+  agent: () => call<AgentCard>("/agent"),
+  telegram: () => call<{ enabled: boolean; bot: string | null }>("/telegram"),
+  linkTelegram: (payload: string, signature: { signature: string; key: string }, address: string) =>
+    call<unknown>("/telegram/link", { method: "POST", body: JSON.stringify({ payload, signature, address }) }),
   setPolicy: (payload: string, signature: { signature: string; key: string }, address: string) =>
     call<unknown>("/owners/policy", { method: "POST", body: JSON.stringify({ payload, signature, address }) }),
 };

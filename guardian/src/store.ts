@@ -25,7 +25,16 @@ export const DEFAULT_POLICY: OwnerPolicy = {
   note: "",
 };
 
-export type Owner = { pkh: string; policy: OwnerPolicy; policySignedAt: Date };
+export type Owner = {
+  pkh: string;
+  policy: OwnerPolicy;
+  policySignedAt: Date;
+  /** Set by /freeze on Telegram: refuse every withdrawal until a new signed policy. */
+  frozenAt?: Date | null;
+};
+
+/** Owners that never signed a policy get DEFAULT_POLICY, "signed" at the epoch. */
+export const UNSIGNED = new Date(0);
 
 export type Review = {
   id: string;
@@ -75,7 +84,33 @@ export type AiCall = {
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
+  promptVersion?: string;
+  promptSha256?: string;
+  turns?: number;
+  toolCalls?: number;
   durationMs: number;
+  at: Date;
+};
+
+export type AiStepKind = "context" | "turn" | "tool_call" | "tool_result";
+
+/** One step of the agent's run, as recorded in ai_steps. */
+export type AiStep = {
+  reviewId: string;
+  seq: number;
+  kind: AiStepKind;
+  name?: string;
+  data: Record<string, unknown>;
+  at: Date;
+};
+
+export type Notification = {
+  ownerPkh: string;
+  channel: "telegram";
+  kind: "review" | "policy" | "freeze" | "link";
+  reviewId?: string;
+  ok: boolean;
+  error?: string;
   at: Date;
 };
 
@@ -95,6 +130,16 @@ export interface Store {
   chainCalls(reviewId: string): Promise<ChainCall[]>;
   addAiCall(c: AiCall): Promise<void>;
   aiCalls(reviewId: string): Promise<AiCall[]>;
+  /** Append a step of the agent's run (seq is assigned per review). */
+  addAiStep(s: Omit<AiStep, "seq">): Promise<AiStep>;
+  aiSteps(reviewId: string): Promise<AiStep[]>;
+  /** Freeze (at) or unfreeze (null) an owner; creates the owner with the default policy if needed. */
+  setFrozen(pkh: string, at: Date | null): Promise<void>;
+  linkTelegram(ownerPkh: string, chatId: number): Promise<void>;
+  unlinkTelegram(chatId: number): Promise<void>;
+  telegramChat(ownerPkh: string): Promise<number | undefined>;
+  ownerByChat(chatId: number): Promise<string | undefined>;
+  addNotification(n: Notification): Promise<void>;
 }
 
 export const GENESIS_HASH = "0".repeat(64);
@@ -139,6 +184,9 @@ export class MemoryStore implements Store {
   private trace = new Map<string, TraceEvent[]>();
   private chain: ChainCall[] = [];
   private ai: AiCall[] = [];
+  private steps = new Map<string, AiStep[]>();
+  private links = new Map<string, number>();
+  readonly notifications: Notification[] = [];
 
   async getOwner(pkh: string) {
     return this.owners.get(pkh);
@@ -200,6 +248,37 @@ export class MemoryStore implements Store {
   }
   async aiCalls(reviewId: string) {
     return this.ai.filter((c) => c.reviewId === reviewId);
+  }
+  async addAiStep(s: Omit<AiStep, "seq">) {
+    const list = this.steps.get(s.reviewId) ?? [];
+    const step = { ...s, seq: list.length };
+    list.push(step);
+    this.steps.set(s.reviewId, list);
+    return step;
+  }
+  async aiSteps(reviewId: string) {
+    return (this.steps.get(reviewId) ?? []).map((s) => ({ ...s }));
+  }
+  async setFrozen(pkh: string, at: Date | null) {
+    const o = this.owners.get(pkh) ?? { pkh, policy: DEFAULT_POLICY, policySignedAt: UNSIGNED };
+    this.owners.set(pkh, { ...o, frozenAt: at });
+  }
+  async linkTelegram(ownerPkh: string, chatId: number) {
+    for (const [o, c] of this.links) if (c === chatId) this.links.delete(o);
+    this.links.set(ownerPkh, chatId);
+  }
+  async unlinkTelegram(chatId: number) {
+    for (const [o, c] of this.links) if (c === chatId) this.links.delete(o);
+  }
+  async telegramChat(ownerPkh: string) {
+    return this.links.get(ownerPkh);
+  }
+  async ownerByChat(chatId: number) {
+    for (const [o, c] of this.links) if (c === chatId) return o;
+    return undefined;
+  }
+  async addNotification(n: Notification) {
+    this.notifications.push(n);
   }
   /** Test hook: tamper with a stored event, as an attacker with DB access would. */
   _tamper(reviewId: string, seq: number, detail: Record<string, unknown>) {
