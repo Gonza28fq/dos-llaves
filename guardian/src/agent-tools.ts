@@ -30,7 +30,8 @@ export const TOOL_SPECS: ToolSpec[] = [
       "The owner's previous withdrawal requests to this guardian, newest first: status, amount in ADA, destination, the reason they gave, who decided and when. Use it to compare this request with the owner's normal behaviour and to spot bursts of requests after refusals.",
     input_schema: {
       type: "object",
-      properties: { limit: { type: "integer", minimum: 1, maximum: 20, description: "How many requests (1-20)." } },
+      // No minimum/maximum: strict tool schemas reject numeric bounds, so the range is enforced in run().
+      properties: { limit: { type: "integer", description: "How many requests, from 1 to 20." } },
       required: ["limit"],
       additionalProperties: false,
     },
@@ -78,8 +79,9 @@ export function makeToolbox(ctx: ToolContext): Toolbox {
 
   const tools: Record<string, (input: Record<string, unknown>) => Promise<unknown>> = {
     async owner_history(input) {
-      const limit = Number(input.limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error("limit must be an integer 1-20");
+      const asked = Number(input.limit);
+      if (!Number.isInteger(asked)) throw new Error("limit must be an integer from 1 to 20");
+      const limit = Math.min(20, Math.max(1, asked));
       const history = await others(limit);
       return {
         count: history.length,

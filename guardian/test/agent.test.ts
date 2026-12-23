@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { makeToolbox } from "../src/agent-tools.js";
+import { makeToolbox, TOOL_SPECS } from "../src/agent-tools.js";
 import { reviewFailClosed } from "../src/ai.js";
 import { ClaudeReviewer, PROMPT_SHA256 } from "../src/claude.js";
 import { reviewWithdrawal } from "../src/review.js";
@@ -53,7 +53,9 @@ describe("agent tools", () => {
     expect(history.count).toBe(1); // not the other owner's request
     const dest = (await tools.run("destination_profile", {})) as any;
     expect(dest).toMatchObject({ allowlisted: false, previousSubmittedByThisOwner: 1, onChain: { utxos: 0, ada: 0 } });
-    await expect(tools.run("owner_history", { limit: 999 })).rejects.toThrow();
+    // Out-of-range limits are clamped; non-integers are refused.
+    expect(((await tools.run("owner_history", { limit: 999 })) as any).requests.length).toBeLessThanOrEqual(20);
+    await expect(tools.run("owner_history", { limit: "x" })).rejects.toThrow();
     await expect(tools.run("sign_transaction", {})).rejects.toThrow(/Unknown tool/);
   });
 });
@@ -122,5 +124,14 @@ describe("ClaudeReviewer (agent loop)", () => {
     expect(steps.map((s) => s.kind)).toEqual(["context", "turn", "tool_call", "tool_result", "turn"]);
     expect((steps[0]!.data as any).input.reason).toBe("my new friend says to invest");
     expect(await store.aiCalls(out.reviewId)).toMatchObject([{ turns: 2, toolCalls: 1, promptSha256: PROMPT_SHA256 }]);
+  });
+});
+
+describe("tool schemas", () => {
+  it("use no numeric or length bounds (strict tool schemas reject them)", () => {
+    const text = JSON.stringify(TOOL_SPECS);
+    for (const k of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems"]) {
+      expect(text).not.toContain(`"${k}"`);
+    }
   });
 });

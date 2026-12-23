@@ -36,6 +36,14 @@ export type GuardianConfig = {
   /** Optional: enables the Telegram channel (alerts + /freeze). */
   telegramToken?: string;
   telegramBot?: string;
+  /** Interface to listen on: 127.0.0.1 locally, 0.0.0.0 in a container. */
+  host: string;
+  /** Built frontend to serve from the same origin (production); API then lives under /guardian. */
+  staticDir?: string;
+  /** Behind a reverse proxy (Railway): take the client IP from X-Forwarded-For. */
+  trustProxy: boolean;
+  /** GUARDIAN_AI=claude only: Claude reviews per UTC day before the rule-based reviewer takes over (0 = no cap). */
+  aiDailyBudget: number;
 };
 
 export function loadConfig(): GuardianConfig {
@@ -80,6 +88,10 @@ export function loadConfig(): GuardianConfig {
     allowedOrigin: env("ALLOWED_ORIGIN") || "http://localhost:5173",
     telegramToken: env("TELEGRAM_BOT_TOKEN") || undefined,
     telegramBot: env("TELEGRAM_BOT_USERNAME").replace(/^@/, "") || undefined,
+    host: env("HOST") || "127.0.0.1",
+    staticDir: env("STATIC_DIR") || undefined,
+    trustProxy: env("TRUST_PROXY") === "1",
+    aiDailyBudget: Math.max(0, Number(env("GUARDIAN_AI_DAILY") || "0") || 0),
   };
 }
 

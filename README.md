@@ -12,6 +12,11 @@ hostage.
 
 Category: *Business smart accounts — Smart wallet + Settings*.
 
+**Live demo (preprod):** https://guardian-production-5b1baeea.up.railway.app —
+connect any CIP-30 wallet set to **preprod** (Lace, Eternl, …) with test ADA from
+the [faucet](https://docs.cardano.org/cardano-testnets/tools/faucet). Telegram
+alerts: [@DosLlavesVeedorBot](https://t.me/DosLlavesVeedorBot).
+
 ## The problem and who pays
 
 A small company's treasury on Cardano today is one seed phrase away from being
@@ -95,6 +100,16 @@ Off-chain CLI (admin side):
 just -f off-chain/Justfile settings-init <guardian-pkh>   # launch Settings
 just -f off-chain/Justfile pause | unpause                # emergency switch
 ```
+
+### Deployment
+
+The live demo is a single container ([`Dockerfile`](Dockerfile)) on Railway with
+a managed Postgres: the guardian serves the built dApp, its API under
+`/guardian` and a Koios proxy under `/koios` from one origin
+([`guardian/src/web.ts`](guardian/src/web.ts)), so there is no CORS and no
+provider key in the browser. Secrets live in the platform's variables. Claude
+reviews are capped per day (`GUARDIAN_AI_DAILY`); past the cap the rule-based
+reviewer answers, and the trace says so.
 
 ## Components
 

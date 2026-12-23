@@ -61,6 +61,11 @@ export class PgStore implements Store {
     return this.pool.end();
   }
 
+  /** Applies db/schema.sql (idempotent). For hosts where the database isn't reachable from outside. */
+  async migrate(schemaSql: string) {
+    await this.pool.query(schemaSql);
+  }
+
   async getOwner(pkh: string): Promise<Owner | undefined> {
     const { rows } = await this.pool.query("SELECT * FROM owners WHERE pkh = $1", [pkh]);
     const r = rows[0];

@@ -1,14 +1,16 @@
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
 import { z } from "zod";
 
-import { type Reviewer, SimulatedReviewer } from "./ai.js";
+import { BudgetedReviewer, type Reviewer, SimulatedReviewer } from "./ai.js";
 import { GuardianChain, loadConfig } from "./chain.js";
 import { PgStore } from "./pg-store.js";
 import { PolicyRequestSchema, setPolicy, verifySignedMessage } from "./policy.js";
 import { reviewWithdrawal } from "./review.js";
 import { DEFAULT_POLICY, MemoryStore, type Store, verifyChain } from "./store.js";
 import { botApi, LinkMessageSchema, TelegramBot } from "./telegram.js";
+import { clientIpOf, withWeb } from "./web.js";
 
 // The guardian's HTTP API. Small on purpose:
 //
@@ -21,6 +23,9 @@ import { botApi, LinkMessageSchema, TelegramBot } from "./telegram.js";
 //   GET  /agent              the AI reviewer: model, prompt (text + sha256), tools
 //   GET  /telegram           whether the Telegram channel is on, and the bot's name
 //   POST /telegram/link      bind a Telegram chat: CIP-8 signature over its one-time code
+//
+// With STATIC_DIR set (production) the same process also serves the built
+// dApp, and these routes move under /guardian (see ./web.ts).
 //
 // Hardening: localhost by default, CORS for one origin, 64 KB bodies, zod on
 // every input, a per-IP rate limit, no secrets in responses or logs.
@@ -58,7 +63,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
 }
 
 /** Fixed window, per IP: generous for a person, a wall for a script. */
-function rateLimiter(perMinute: number) {
+export function rateLimiter(perMinute: number) {
   const hits = new Map<string, { n: number; since: number }>();
   return (ip: string) => {
     const now = Date.now();
@@ -83,8 +88,11 @@ export function createApp(deps: {
   telegramBot?: string;
   network: string;
   allowedOrigin: string;
+  /** How to tell clients apart for the rate limit (behind a proxy: X-Forwarded-For). */
+  clientIp?: (req: IncomingMessage) => string;
 }) {
   const allow = rateLimiter(30);
+  const clientIp = deps.clientIp ?? ((req: IncomingMessage) => req.socket.remoteAddress ?? "?");
 
   const routes = async (req: IncomingMessage, url: URL): Promise<[number, unknown]> => {
     const { store, chain } = deps;
@@ -119,7 +127,10 @@ export function createApp(deps: {
     }
 
     if (req.method === "GET" && path === "/agent") {
-      return [200, deps.agent ?? { reviewer: deps.reviewer?.name ?? "off" }];
+      const budget = deps.reviewer instanceof BudgetedReviewer
+        ? { dailyBudget: deps.reviewer.perDay, remainingToday: deps.reviewer.remaining() }
+        : {};
+      return [200, { ...(deps.agent as object ?? { reviewer: deps.reviewer?.name ?? "off" }), ...budget }];
     }
 
     if (req.method === "GET" && path === "/telegram") {
@@ -202,7 +213,7 @@ export function createApp(deps: {
       res.writeHead(204).end();
       return;
     }
-    if (!allow(req.socket.remoteAddress ?? "?")) {
+    if (!allow(clientIp(req))) {
       res.writeHead(429).end(json({ error: "Too many requests" }));
       return;
     }
@@ -223,7 +234,15 @@ export function createApp(deps: {
 
 async function main() {
   const config = loadConfig();
-  const store: Store = config.databaseUrl ? PgStore.connect(config.databaseUrl) : new MemoryStore();
+  let store: Store = new MemoryStore();
+  if (config.databaseUrl) {
+    const pgStore = PgStore.connect(config.databaseUrl);
+    if (process.env.DB_MIGRATE === "1") {
+      await pgStore.migrate(readFileSync(new URL("../db/schema.sql", import.meta.url), "utf-8"));
+      console.log("  schema applied (db/schema.sql)");
+    }
+    store = pgStore;
+  }
   const chain = await GuardianChain.start(config, store);
   let reviewer: Reviewer | null = null;
   let agent: unknown = { reviewer: config.ai };
@@ -232,6 +251,7 @@ async function main() {
     const { ClaudeReviewer, agentCard } = await import("./claude.js");
     reviewer = new ClaudeReviewer();
     agent = { reviewer: "claude", ...agentCard() };
+    if (config.aiDailyBudget > 0) reviewer = new BudgetedReviewer(reviewer, new SimulatedReviewer(), config.aiDailyBudget);
   }
   let telegram: TelegramBot | undefined;
   if (config.telegramToken) {
@@ -247,9 +267,18 @@ async function main() {
     telegramBot: config.telegramBot,
     network: config.network,
     allowedOrigin: config.allowedOrigin,
+    clientIp: clientIpOf(config.trustProxy),
   });
-  createServer(app).listen(config.port, "127.0.0.1", () => {
-    console.log(`Guardian ${chain.guardianPkh} on http://127.0.0.1:${config.port}`);
+  const handler = config.staticDir
+    ? withWeb(app, {
+        staticDir: config.staticDir,
+        koiosUrl: `https://${config.network}.koios.rest`,
+        clientIp: clientIpOf(config.trustProxy),
+        allow: rateLimiter(240),
+      })
+    : app;
+  createServer(handler).listen(config.port, config.host, () => {
+    console.log(`Guardian ${chain.guardianPkh} on http://${config.host}:${config.port}${config.staticDir ? " (serving the dApp)" : ""}`);
     console.log(`  network ${config.network} · vault ${chain.vaultAddress}`);
     console.log(`  trail: ${config.databaseUrl ? "postgres" : "memory"} · reviewer: ${reviewer?.name ?? "off"} · telegram: ${telegram ? "on" : "off"}`);
   });

@@ -128,3 +128,53 @@ export async function reviewFailClosed(
     clearTimeout(timer);
   }
 }
+
+/**
+ * Caps the paid reviewer at `perDay` reviews per UTC day; past the cap the
+ * fallback (the rule-based reviewer) answers. For a public demo: the real
+ * agent is on display without an open-ended bill. The count is per process.
+ */
+export class BudgetedReviewer implements Reviewer {
+  private day = "";
+  private used = 0;
+  private current: Reviewer;
+
+  constructor(
+    private readonly primary: Reviewer,
+    private readonly fallback: Reviewer,
+    readonly perDay: number,
+    private readonly now: () => Date = () => new Date(),
+  ) {
+    this.current = primary;
+  }
+
+  get name() {
+    return this.current.name;
+  }
+
+  /** Reviews left today on the primary reviewer. */
+  remaining() {
+    this.roll();
+    return Math.max(0, this.perDay - this.used);
+  }
+
+  private roll() {
+    const today = this.now().toISOString().slice(0, 10);
+    if (today !== this.day) {
+      this.day = today;
+      this.used = 0;
+    }
+  }
+
+  async review(input: AiInput, hooks?: ReviewHooks): Promise<AiVerdict> {
+    this.roll();
+    if (this.used < this.perDay) {
+      this.used += 1;
+      this.current = this.primary;
+    } else {
+      this.current = this.fallback;
+      await hooks?.onStep?.("context", "budget", { note: `daily ${this.primary.name} budget (${this.perDay}) used; ${this.fallback.name} reviewer answers` });
+    }
+    return this.current.review(input, hooks);
+  }
+}

@@ -1,0 +1,11 @@
+**/node_modules
+**/dist
+**/.env.local
+**/.secrets
+off-chain/.env
+.git
+on-chain/build
+on-chain/plutus.json
+devnet
+*.md
+!frontend/**/*.md
